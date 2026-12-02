@@ -16,6 +16,7 @@ Keys
     r / b           ... cached / baited retrieval      for all of these)
     k / x           ... occupied / empty check
     e / f           ... eating bout / feeder visit
+    m               ... detected MUA event
     + / -           zoom the video in / out
     h               grab the video (move the mouse to drag it); h again to drop
     z               back to full frame
@@ -27,16 +28,22 @@ Keys
 """
 
 import numpy as np
+from spike_video_gui import launch, sort_cells_by_peak_time, add_repo_to_path  # noqa: F401
 
-from spike_video_gui import launch, sort_cells_by_peak_time  # noqa: F401
+import sys
+sys.path.append("..//utils/")
+sys.path.append("..//stim/")
+sys.path.append("..//neural/")
+import cell_filters
+import remote_activation_mua as ram      # MUA detection, shared with the analyses
 
 
 # --------------------------------------------------------------------------- #
 #  PARAMETERS                                                                  #
 # --------------------------------------------------------------------------- #
 
-bird = 'TRQ82'
-session_id = '260813'
+bird = 'ROS107'
+session_id = '260925'
 root_dir = 'Z:/Isabel/data/lhy_implants/'
 session_dir = f'{root_dir}{bird}/{bird}_{session_id}/'
 
@@ -73,8 +80,9 @@ spike_t_window = 250
 smoothing = None
 
 # phy cluster IDs to plot; None = all rows of aligned_spikes.npy
-# cell_ids = None
-cell_ids = [53, 82, 150, 164, 193, 311, 44, 210]
+cell_ids = None
+# cell_ids = [53, 82, 150, 164, 193, 311, 44, 210] # TRQ 260813
+# cell_ids = [9, 24, 20, 49, 38, 50, 42, 60, 46, 79, 52, 236, 70, 248, 101, 19, 58, 111, 95, 134, 23, 36, 83] # ROS 9/25
 
 # indices that sort the rows of aligned_spikes.npy into the desired order;
 # None = keep the order they are stored in
@@ -85,6 +93,15 @@ if sort_to_use == 'rastermap':
     cell_sort = np.asarray(_rm['isort']).ravel()
 
 # cell_sort = np.load(f'{data_dir}depth_sort.npy')
+
+# group rows by waveform cell type first ('wf_cluster' from build_data_dict
+# step 2b), keeping the cell_sort order within each type.  Types run 0, 1, ...
+# (narrowest first), with unclassified cells (negative codes) at the bottom.
+group_by_cell_type = True
+cell_type = None
+if group_by_cell_type:
+    _dd = np.load(f'{root_dir}good_session_data.npy', allow_pickle=True).item()
+    cell_type = _dd[bird][session_id]['wf_cluster']
 
 
 # --------------------------------------------------------------------------- #
@@ -151,8 +168,98 @@ video_downsample = 1          # 2 halves a 1896x640 frame if playback stutters
 # check_unscored -- anything else is ignored with a warning
 events = None
 
-# phy cluster ID per row of aligned_spikes.npy; None = read the tsv
-cluster_ids = None
+# phy cluster ID per row of aligned_spikes.npy, from the sidecar written by
+# build_data_dict step 4 (already masked to keep_cells); None = read the tsv
+cluster_ids = np.load(f'{data_dir}aligned_spikes_ids.npy')
+
+
+# --------------------------------------------------------------------------- #
+#  CELL SELECTION  (same as the remote-activation analyses)                   #
+# --------------------------------------------------------------------------- #
+# cell selection: putative somatic LHy cells (cell_filters.select_cells, shared with
+# pca_dimensionality and cluster_event_vectors), then the firing-rate filter
+LHY_ONLY = True                   # keep only cells in or near LHy ('in_lhy')
+KEEP_CLUSTERS = [-1, 2, 3, 4, 5]  # waveform clusters to keep; None keeps all
+MIN_WIDTH_MS = None
+MIN_ABS_ASYMMETRY = None
+CELL_FILTERS = dict(use_stim_filter=False, fr_thresh=1.0, cell_type='all')  # as pop_vector_expectation
+
+# True: the raster shows only these cells (the ones MUA detection sums over),
+# in the cell_sort order; False: the raster shows cell_ids / all rows as set
+# above, while MUA detection still uses the selection
+show_only_selected_cells = True
+
+_dd = np.load(f'{root_dir}good_session_data.npy', allow_pickle=True).item()
+_n_cells = np.load(f'{data_dir}aligned_spikes.npy', mmap_mode='r').shape[0]
+_keep, _reason = cell_filters.select_cells(
+    _dd[bird][session_id], _n_cells, lhy_only=LHY_ONLY, keep_clusters=KEEP_CLUSTERS,
+    min_width_ms=MIN_WIDTH_MS, min_abs_asymmetry=MIN_ABS_ASYMMETRY)
+if _keep is None:
+    raise ValueError(f'cell selection failed: {_reason}')
+_fr_keep, _ = cell_filters.filter_cells(_dd, bird, session_id, _n_cells,
+                                        verbose=False, **CELL_FILTERS)
+selected_cells = _keep & _fr_keep                     # mask over rows of aligned_spikes.npy
+print(f'cell selection: {selected_cells.sum()}/{_n_cells} cells')
+
+if show_only_selected_cells:
+    _selected_ids = cluster_ids[selected_cells].tolist()
+    cell_ids = (_selected_ids if cell_ids is None
+                else [c for c in cell_ids if c in _selected_ids])
+
+
+# --------------------------------------------------------------------------- #
+#  MUA EVENTS  (remote activation)                                             #
+# --------------------------------------------------------------------------- #
+# Detected here with remote_activation_mua.detect_mua_events so the marks are
+# exactly the events the analyses use. Tune these, then copy the values back
+# into remote_activation_mua / remote_activation_next_action / cluster_event_vectors.
+show_mua = True
+
+# detection: population trace over the MUA cells (mua_method), smoothed, z-scored against free
+# frames (outside every interval in mua_busy_with, padded); events exceed
+# mua_thresh_sd and run between the returns to mua_edge_sd
+mua_method = 'coactive'         # 'sum': summed spike counts (dominated by high-rate cells)
+                              # 'mean_z': each cell z-scored, then averaged (equal votes)
+                              # 'coactive': number of cells with a spike per frame
+mua_thresh_sd = 2.0
+mua_edge_sd = 0.0
+mua_smooth_s = 0.02           # gaussian SD, s (< 1 frame at 50 Hz: nearly no-op)
+mua_min_dur_s = 0.0
+mua_min_gap_s = 0.0
+mua_interaction_pad_s = 0.1   # excluded on both sides of every busy interval
+mua_busy_with = ('site', 'feeder', 'eating', 'visit')
+mua_visit_window = (-0.5, 0.1)   # s around perch arrival, for the 'visit' intervals
+mua_max_check_dur = 1.5
+
+# mark drawn in the ethogram: centered on the MUA peak, s
+mua_window = (-0.04, 0.04)
+
+# which cells the summed trace uses: 'selected' = the CELL SELECTION above
+# (as in the analysis scripts); 'all' = every row of aligned_spikes.npy
+mua_cells = 'selected'
+
+mua_events = None
+mua_trace = None          # z-scored summed activity, drawn under the ethogram
+if show_mua:
+    _spikes = np.load(f'{data_dir}aligned_spikes.npy')
+    _n_cells, _n_frames = _spikes.shape
+    if mua_cells == 'selected':
+        _spikes = _spikes[selected_cells]
+    _ev = ram.load_session_events(data_dir, _n_frames, dt=1 / fps,
+                                  max_check_dur=mua_max_check_dur,
+                                  visit_window=mua_visit_window,
+                                  busy_with=mua_busy_with)
+    _pad = int(round(mua_interaction_pad_s * fps))
+    _free = ~ram.intervals_to_mask(*_ev['busy'], _n_frames, pad_frames=_pad)
+    _start, _end, _peak, _z = ram.detect_mua_events(
+        _spikes, _free, 1 / fps, smooth_s=mua_smooth_s, thresh_sd=mua_thresh_sd,
+        edge_sd=mua_edge_sd, min_dur_s=mua_min_dur_s, min_gap_s=mua_min_gap_s,
+        method=mua_method)
+    _w0, _w1 = int(round(mua_window[0] * fps)), int(round(mua_window[1] * fps))
+    mua_events = (_peak + _w0, _peak + _w1)
+    mua_trace = _z
+    print(f'MUA: {_peak.size} events from {_spikes.shape[0]} cells '
+          f'({100 * _free.mean():.0f}% of frames free, {mua_method}, threshold {mua_thresh_sd} SD)')
 
 
 # --------------------------------------------------------------------------- #
@@ -166,6 +273,7 @@ if __name__ == '__main__':
            smoothing=smoothing,
            cell_ids=cell_ids,
            cell_sort=cell_sort,
+           cell_type=cell_type,
            repo_root=repo_root,
            ks_dir=ks_dir,
            only_good=only_good,
@@ -184,4 +292,7 @@ if __name__ == '__main__':
            playback_speed=playback_speed,
            video_downsample=video_downsample,
            events=events,
-           cluster_ids=cluster_ids)
+           cluster_ids=cluster_ids,
+           mua_events=mua_events,
+           mua_trace=mua_trace,
+           mua_thresh=mua_thresh_sd if show_mua else None)

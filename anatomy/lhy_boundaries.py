@@ -8,6 +8,10 @@ histology and can be compared directly. Everything else reuses the existing
 anatomy code: get_probe_coords_lhy.get_channel_cell_pos does the probe
 geometry, exactly as step 3 does.
 
+A shank with no scar (it never left one, or the scar cannot be traced) is
+registered to a shank that has one: same direction, offset by the known shank
+spacing -- see infer_missing_shanks. Such shanks are labelled 'inferred'.
+
 Step 8 of build_data_dict:
 
     data_dict[bird]['lhy_dvs']      (n_shanks, 2) [shallowest, deepest] DV of
@@ -17,6 +21,10 @@ Step 8 of build_data_dict:
                                     distance along the track from the surface
     data_dict[bird]['lhy_segments'] per shank, (n_segments, 4):
                                     [dv_in, dv_out, travel_in, travel_out]
+    data_dict[bird]['lhy_track_source'] per shank, where the track used here
+                                    came from: 'annotation' (its own scar),
+                                    'inferred' (registered to another shank's
+                                    scar), 'none' or 'excluded'
 
     data_dict[bird][session]['lhy_ch_pos']  (n_channels, 3) from the scar track
     data_dict[bird][session]['lhy_cell_pos'](n_cells, 3)
@@ -40,24 +48,180 @@ ANNOTATION_FMT = '{root}{bird}/histology_annotations/{bird}_lhy_rois.json'
 TOL_UM = 150.0
 
 
+def probe_geometry(bird_data):
+    '''
+    The probe facts infer_missing_shanks needs, pulled out of a bird's entry
+    in the data dict (as written by get_raw_anatomy_info). Missing fields come
+    back as None / NaN, which simply switches the matching refinement off.
+    '''
+    head = np.ravel(np.asarray(bird_data.get('head_angle', [np.nan]), float))
+    pitch_deg = head[-1]
+    intended = bird_data.get('raw_intended_coords')
+    return dict(
+        shank_dist=bird_data.get('shank_dist', np.nan),
+        intended_ml_um=(None if intended is None else
+                        np.atleast_2d(np.asarray(intended, float))[:, 0] * 1000.0),
+        hist_rad=0.0 if not np.isfinite(pitch_deg) else hist_rad_from_pitch(pitch_deg),
+        final_depth=bird_data.get('final_depth'))
+
+
+def infer_missing_shanks(insert_coords, tip_coords, shank_dist,
+                         intended_ml_um=None, hist_rad=0.0, final_depth=None,
+                         missing=None, reference=None):
+    '''
+    Register shanks that have no track of their own to a shank that does.
+
+    The shanks of one probe are roughly rigid and parallel, so a missing shank is the
+    the reference shank's track moved AP/ML by the shank spacing:
+
+    - direction: the reference shank's
+    - ML offset: the difference in intended ML between the two shanks 
+      (measured during probe implant surgery).
+    - AP offset: what is left of the shank spacing once the ML difference is
+      accounted for, applied at the tips: ml_to_ap_dist(..., at_surface=False).
+      Higher shank index = more anterior
+    - TODO may update the below conventions to use annotated surface instead
+    - track length: the reference track's, less the difference between the two
+      shanks' final depths (final_ref - final_missing) -- the shanks break the
+      surface at different points in the probe's travel, and that difference
+      is how much later the missing shank went in. This keeps (track length -
+      final depth) equal across shanks, so with per-shank session depths
+      probe_to_brain puts matching channels of the two shanks exactly one
+      rigid offset apart
+    - insertion point: the tip carried back up the track by that length
+
+    Params
+    ------
+    insert_coords : (n_shanks, 2) [ML, AP] um, NaN rows where unknown
+    tip_coords : (n_shanks, 3) [ML, AP, DV] um, NaN rows where unknown
+    shank_dist : distance between neighbouring shanks, um
+    intended_ml_um : (n_shanks,) intended insertion ML per shank, um
+        (None / NaN = shanks assumed to share an ML)
+    hist_rad : head rotation relative to the atlas, hist_rad_from_pitch(pitch)
+    final_depth : per-shank drive depth of the histology scar, um
+    missing : bool (n_shanks,), shanks to fill. Default: every NaN row
+    reference : bool (n_shanks,), shanks allowed as a reference. Default:
+        every complete row that is not in `missing`
+
+    Returns
+    -------
+    insert_coords, tip_coords : copies with the inferred shanks filled in
+    inferred : bool (n_shanks,)
+    ref_idx : int (n_shanks,), the reference shank of each inferred shank
+        (-1 elsewhere)
+    '''
+    insert = np.atleast_2d(np.array(insert_coords, float))
+    tip = np.atleast_2d(np.array(tip_coords, float))
+    n_shanks = insert.shape[0]
+    inferred = np.zeros(n_shanks, bool)
+    ref_idx = np.full(n_shanks, -1)
+
+    have = np.isfinite(insert).all(1) & np.isfinite(tip).all(1)
+    missing = ~have if missing is None else np.ravel(np.asarray(missing, bool))
+    reference = (have & ~missing if reference is None
+                 else np.ravel(np.asarray(reference, bool)) & have & ~missing)
+    if not missing.any() or not reference.any():
+        return insert, tip, inferred, ref_idx
+
+    shank_dist = float(np.asarray(shank_dist, float).ravel()[0]) \
+        if shank_dist is not None else np.nan
+    if not np.isfinite(shank_dist) or shank_dist <= 0:
+        print("  cannot register the untraced shank(s) to a traced one: no "
+              "'shank dist' in the anatomy sheet")
+        return insert, tip, inferred, ref_idx
+
+    ml_int = (np.full(n_shanks, np.nan) if intended_ml_um is None
+              else np.ravel(np.asarray(intended_ml_um, float)))
+    depth = (np.full(n_shanks, np.nan) if final_depth is None
+             else get_probe_coords_lhy.parse_per_shank(final_depth, n_shanks,
+                                                       name='final_depth'))
+
+    refs = np.flatnonzero(reference)
+    for j in np.flatnonzero(missing):
+        i = refs[np.argmin(np.abs(refs - j))]          # nearest traced shank
+        track = tip[i] - np.array([insert[i, 0], insert[i, 1], 0.0])
+        length = np.linalg.norm(track)
+        if length == 0 or track[2] <= 0:
+            continue
+        direction = track / length
+
+        d_ml = ml_int[j] - ml_int[i]
+        if not np.isfinite(d_ml):
+            d_ml = 0.0
+        span = shank_dist * abs(j - i)
+        side = np.sign(j - i)                          # higher index = anterior
+        d_ap = side * get_probe_coords_lhy.ml_to_ap_dist(
+            0.0, d_ml, shank_dist=span, hist_rad=hist_rad, at_surface=False)
+
+        d_len = depth[i] - depth[j]
+        if np.isfinite(d_len):
+            length_j = length - d_len
+        else:
+            # flat surface: the probe's across-shank axis has a DV component
+            # of sin(hist_rad), which the track has to make up
+            along_probe = np.sqrt(max(span ** 2 - d_ml ** 2, 0.0))
+            length_j = length + side * along_probe * np.sin(hist_rad) / direction[2]
+        if length_j <= 0:
+            continue
+
+        tip[j] = [tip[i, 0] + d_ml, tip[i, 1] + d_ap, length_j * direction[2]]
+        insert[j] = (tip[j] - length_j * direction)[:2]
+        inferred[j] = True
+        ref_idx[j] = i
+    return insert, tip, inferred, ref_idx
+
+
 def load_probe_track(bird, data_root, shank_ids, exclude_shank=None,
-                     annotation_fmt=ANNOTATION_FMT, **roi_overrides):
+                     annotation_fmt=ANNOTATION_FMT, shank_dist=None,
+                     intended_ml_um=None, hist_rad=0.0, final_depth=None,
+                     infer_missing=True, **roi_overrides):
     '''
     Load a bird's annotations and pull out the scar track.
 
     Returns (rois, insert_coords, tip_coords) in get_probe_coords_lhy's format,
-    or (None, None, None) if the bird has no annotation file. Excluded shanks,
-    and shanks with no scar traced, come back as NaN.
+    or (None, None, None) if the bird has no annotation file. Excluded shanks
+    come back as NaN.
+
+    A shank with no scar traced is registered to the nearest shank that has
+    one (infer_missing_shanks), provided shank_dist is given -- pass
+    **probe_geometry(data_dict[bird]) for shank_dist, intended_ml_um, hist_rad
+    and final_depth. Without shank_dist, or with infer_missing=False, or when
+    no shank at all is traced, untraced shanks come back as NaN, as before.
+    Excluded shanks are never inferred and never used as a reference.
+
+    Where each shank's track came from is left on the returned object:
+        rois.shank_source : (n_shanks,) 'annotation' / 'inferred' / 'none' /
+                            'excluded'
+        rois.shank_ref    : (n_shanks,) label of the shank an inferred shank
+                            was registered to, None elsewhere
     '''
     path = annotation_fmt.format(root=data_root, bird=bird)
     if not os.path.isfile(path):
         return None, None, None
     rois = load_lhy_rois(path, **roi_overrides)
-    insert, tip = rois.probe_inputs(shanks=[str(s) for s in np.ravel(shank_ids)])
+    labels = [str(s) for s in np.ravel(shank_ids)]
+    insert, tip = rois.probe_inputs(shanks=labels)
+    drop = np.zeros(len(labels), bool)
     if exclude_shank is not None:
-        drop = np.ravel(np.asarray(exclude_shank, bool))
-        insert[drop[:len(insert)]] = np.nan
-        tip[drop[:len(tip)]] = np.nan
+        flags = np.ravel(np.asarray(exclude_shank, bool))
+        drop[:len(flags)] = flags[:len(drop)]
+        insert[drop] = np.nan
+        tip[drop] = np.nan
+
+    traced = np.isfinite(insert).all(1) & np.isfinite(tip).all(1)
+    source = np.where(traced, 'annotation', 'none')
+    source[drop] = 'excluded'
+    ref = np.full(len(labels), None, dtype=object)
+    if infer_missing and shank_dist is not None and traced.any():
+        insert, tip, inferred, ref_idx = infer_missing_shanks(
+            insert, tip, shank_dist, intended_ml_um=intended_ml_um,
+            hist_rad=hist_rad, final_depth=final_depth,
+            missing=~traced & ~drop, reference=traced)
+        for j in np.flatnonzero(inferred):
+            source[j] = 'inferred'
+            ref[j] = labels[ref_idx[j]]
+    rois.shank_source = source
+    rois.shank_ref = ref
     return rois, insert, tip
 
 
@@ -69,12 +233,21 @@ def fill_anatomy_from_annotations(data_dict, bird_ids, root_dir, data_root=None,
     have spreadsheet histology are left as they were--the annotation is only 
     reported next to them, as a cross-check.
 
+    A shank with no histology anywhere -- nothing in the spreadsheet and no
+    scar traced -- is registered to a shank of the same probe that does have
+    histology (infer_missing_shanks), as long as the bird has annotations with
+    at least one shank traced. It is registered to that shank's coordinates as 
+    used here (the spreadsheet's, if the spreadsheet has them), so the shanks
+    of one probe stay rigid in cell_pos.
+
     Call between get_probe_coords_lhy.convert_anatomy_info() and
     save_cell_positions().
 
     Writes data_dict[bird]['anatomy_source'], one label per shank
-    ('spreadsheet' / 'annotation' / 'intended' / 'excluded'), so later steps
-    can tell which frame a bird's positions are in.
+    ('spreadsheet' / 'annotation' / 'inferred' / 'intended' / 'excluded'), so
+    later steps can tell which frame a bird's positions are in. 'inferred'
+    shanks also get data_dict[bird]['anatomy_ref_shank'], the label of the
+    shank they were registered to (None for every other shank).
     '''
     data_root = root_dir if data_root is None else data_root
     for bird in bird_ids:
@@ -92,14 +265,17 @@ def fill_anatomy_from_annotations(data_dict, bird_ids, root_dir, data_root=None,
         sheet_tip = np.isfinite(raw_tip[:, :2]).all(axis=1)
         source = np.where(sheet_insert | sheet_tip, 'spreadsheet', 'intended')
         source[exclude] = 'excluded'
+        ref_shank = np.full(len(shank_ids), None, dtype=object)
+        bd['anatomy_ref_shank'] = ref_shank
 
         need = ~(sheet_insert & sheet_tip) & ~exclude
         if not need.any() and not (sheet_tip & ~exclude).any():
             bd['anatomy_source'] = source
             continue
 
-        _, gui_insert, gui_tip = load_probe_track(
-            bird, data_root, shank_ids, exclude_shank=exclude)
+        geometry = probe_geometry(bd)
+        rois, gui_insert, gui_tip = load_probe_track(
+            bird, data_root, shank_ids, exclude_shank=exclude, **geometry)
         if gui_insert is None:
             if need.any():
                 print(f'  {bird}: no histology annotations on file -- shanks '
@@ -114,11 +290,8 @@ def fill_anatomy_from_annotations(data_dict, bird_ids, root_dir, data_root=None,
             if exclude[s]:
                 continue
             gi, gt = gui_insert[s], gui_tip[s]
-            if not (np.isfinite(gi).all() and np.isfinite(gt).all()):
-                if need[s]:
-                    print(f'  {bird} shank {sh}: no scar traced in the '
-                          f'annotations -- keeping the intended-coords estimate')
-                continue
+            if rois.shank_source[s] != 'annotation':
+                continue        # no scar of its own: handled below
 
             if need[s]:
                 insert[s], tip[s] = gi, gt
@@ -146,6 +319,30 @@ def fill_anatomy_from_annotations(data_dict, bird_ids, root_dir, data_root=None,
                     print(f'  {bird} shank {sh}: spreadsheet vs annotation differ '
                           f'by {d_ins:.0f} um at the insertion and {d_tip:.0f} um '
                           f'at the tip (keeping the spreadsheet)')
+
+        # shanks with no histology of their own, anywhere: register them to a
+        # shank that has some, in the coordinates that shank ended up with
+        todo = (need & ~(sheet_insert | sheet_tip)
+                & (rois.shank_source == 'inferred'))
+        if todo.any():
+            insert, tip, inferred, ref_idx = infer_missing_shanks(
+                insert, tip, missing=todo,
+                reference=np.isin(source, ('spreadsheet', 'annotation')),
+                **geometry)
+            for s in np.flatnonzero(inferred):
+                source[s] = 'inferred'
+                ref_shank[s] = str(shank_ids[ref_idx[s]])
+                print(f'  {bird} shank {shank_ids[s]}: no histology -- '
+                      f'registered to shank {ref_shank[s]} '
+                      f'({source[ref_idx[s]]}), parallel and '
+                      f"{geometry['shank_dist']:.0f} um apart: insert ML/AP = "
+                      f'{insert[s, 0]:.0f}/{insert[s, 1]:.0f} um, tip ML/AP/DV = '
+                      f'{tip[s, 0]:.0f}/{tip[s, 1]:.0f}/{tip[s, 2]:.0f} um')
+        for s in np.flatnonzero(need & (rois.shank_source != 'annotation')
+                                & (source != 'inferred')):
+            print(f'  {bird} shank {shank_ids[s]}: no scar traced in the '
+                  f'annotations, and it could not be registered to another '
+                  f'shank -- keeping the intended-coords estimate')
 
         bd['insert_coords'] = insert
         bd['tip_coords'] = tip
@@ -258,7 +455,8 @@ def collect_lhy_positions(data_dict, bird_ids, root_dir, data_root=None,
         bird_data = data_dict[bird]
         rois, insert, tip = load_probe_track(
             bird, data_root, bird_data['shank_ids'],
-            exclude_shank=bird_data.get('exclude_shank'), **roi_overrides)
+            exclude_shank=bird_data.get('exclude_shank'),
+            **probe_geometry(bird_data), **roi_overrides)
         if rois is None:
             print(f'\n{bird}: no LHy annotations on file - skipped')
             continue
@@ -276,11 +474,19 @@ def collect_lhy_positions(data_dict, bird_ids, root_dir, data_root=None,
         bird_data['lhy_travel'] = travel
         bird_data['lhy_segments'] = segments
         bird_data['lhy_tol_um'] = float(tol_um)
+        bird_data['lhy_track_source'] = rois.shank_source
         for s, shank in enumerate(np.ravel(bird_data['shank_ids'])):
-            if np.isnan(dvs[s]).all():
-                print(f'  shank {shank}: the track never enters the LHy')
+            how = rois.shank_source[s]
+            if how == 'inferred':
+                how = f'inferred from shank {rois.shank_ref[s]}'
+            if how in ('none', 'excluded'):
+                # no track at all is not the same as a track that misses
+                print(f'  shank {shank}: no track ({how}) -- its channels are '
+                      f'NOT tested against the LHy')
+            elif np.isnan(dvs[s]).all():
+                print(f'  shank {shank} [{how}]: the track never enters the LHy')
             else:
-                print(f'  shank {shank}: LHy from DV {dvs[s, 0]:.0f} to '
+                print(f'  shank {shank} [{how}]: LHy from DV {dvs[s, 0]:.0f} to '
                       f'{dvs[s, 1]:.0f} um')
 
         for session_id in bird_data['all_sessions']:

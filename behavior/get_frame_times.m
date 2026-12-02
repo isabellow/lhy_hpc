@@ -2,12 +2,12 @@
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %% Set file paths
 addpath(genpath('C:\Users\ilow1\Documents\code\lhy_hpc\utils\')) % functions to read Intan files
-bird_id = 'ROS107';
-session_date = '261004';
+bird_id = 'CHC13';
+session_date = '261201';
 % session_root = ['Z:\Isabel\data\hpc_implants\', bird_id, '\'];
 session_root = ['Z:\Isabel\data\lhy_implants\', bird_id, '\'];
 session_dir = [bird_id, '_', session_date '\'];
-ephys_dir = 'ROS107_261004_123802\';
+ephys_dir = 'CHC13_261201_140917\';
 
 data_dir = fullfile(fileparts(session_root), [session_dir, ephys_dir]);
 
@@ -24,7 +24,7 @@ mkdir(save_dir)
 frame_rate = 50;
 start_frame_idx = 0*frame_rate + 1; % first frame to keep
 % end_frame_idx = ((1*60 + 55)*60 + 0)*50; % number of frames to keep
-end_frame_idx = 566022;
+end_frame_idx = 327648;
 
 %% load the frame times from Intan
 % Get the digital input (frame times on dig in ch1)
@@ -52,7 +52,7 @@ frame_starts = frame_starts(start_frame_idx:end_frame_idx);
 frame_ends = frame_ends(start_frame_idx:end_frame_idx);
 framet = frame_starts / header.sample_rate;
 
-%% save to a numpy array
+%% save to a numpy arrayframet
 writeNPY(framet, fullfile(save_dir, save_file_name));
 save(fullfile(data_dir, 'intan_info.mat'), 'header')
 

@@ -182,3 +182,57 @@ def apply_cell_filter(keep, **arrays):
                 f'rows but the mask covers {keep.shape[0]} cells')
         out[name] = arr[keep]
     return out
+
+
+def select_cells(session_data, n_cells, lhy_only=False, keep_clusters=None,
+                 min_width_ms=None, min_abs_asymmetry=None):
+    '''
+    Mask over the rows of aligned_spikes.npy for putative somatic LHy cells.
+    Every criterion is off by default. Moved here from pca_dimensionality so
+    the same selection can be used by every analysis.
+
+    Params
+    ------
+    lhy_only : bool
+        keep only cells flagged in 'in_lhy' (in or near LHy)
+    keep_clusters : list of int or None
+        waveform clusters ('wf_cluster') to keep; None keeps every cell.
+        Negative codes (unclassified, noise, ...) are dropped unless listed.
+    min_width_ms, min_abs_asymmetry : float or None
+        per-cell thresholds on 'wf_features_v2'; NaN features fail
+
+    Returns
+    -------
+    keep : bool array, shape (n_cells,), or None if the session can't be filtered
+    reason : str or None
+        why the session can't be filtered, when keep is None
+    '''
+    keep = np.ones(n_cells, dtype=bool)
+
+    if lhy_only:
+        if 'in_lhy' not in session_data:
+            return None, "no 'in_lhy' (no LHy annotations for this bird?)"
+        in_lhy = np.asarray(session_data['in_lhy'])
+        if in_lhy.shape[0] != n_cells:
+            return None, f"'in_lhy' has {in_lhy.shape[0]} cells, aligned_spikes has {n_cells}"
+        keep &= in_lhy.astype(bool)     # cells without a position are already False
+
+    if keep_clusters is not None:
+        if 'wf_cluster' not in session_data:
+            return None, "no 'wf_cluster' (run cluster_waveform_features)"
+        wf_cluster = np.asarray(session_data['wf_cluster'])
+        if wf_cluster.shape[0] != n_cells:
+            return None, f"'wf_cluster' has {wf_cluster.shape[0]} cells, aligned_spikes has {n_cells}"
+        keep &= np.isin(wf_cluster, keep_clusters)
+
+    if (min_width_ms is not None) or (min_abs_asymmetry is not None):
+        if 'wf_features_v2' not in session_data:
+            return None, "no 'wf_features_v2' (run collect_waveform_data)"
+        feats = session_data['wf_features_v2']
+        with np.errstate(invalid='ignore'):     # NaN features fail the threshold
+            if min_width_ms is not None:
+                keep &= np.asarray(feats['width_ms']) >= min_width_ms
+            if min_abs_asymmetry is not None:
+                keep &= np.abs(np.asarray(feats['asymmetry'])) >= min_abs_asymmetry
+
+    return keep, None

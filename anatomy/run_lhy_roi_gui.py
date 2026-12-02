@@ -49,6 +49,21 @@ Per section
                           landmark at the same depth as the entry point
     7. -> or u            next section (autosaves)
 
+Damaged sections
+----------------
+    Never draw a surface you do not trust -- a wrong DV on one section's scar
+    biases the fitted track for all of them -- and do not press 'd' (that takes
+    the section out of the AP count).  Either:
+    * leave the section completely alone (no y / n / ?, no ellipse): the LHy
+      of its neighbours is extended across it, or
+    * trace the scar (1-8, t) and draw the ellipse (e), and nothing else.  On
+      load, the section is placed by registering its scar on the track fitted
+      to the intact sections, and the ellipse follows.  Still tick 'x' if the
+      section is flipped.  A midline (m) is optional and tightens the result;
+      skip 'v', which would copy the previous section's surface.
+    An ellipse on a damaged section with NO scar cannot be placed, and leaves
+    a gap in the LHy at that section.
+
 Other keys
 ----------
     left / right    previous / next section     u   next unreviewed
@@ -73,6 +88,7 @@ Loading for analysis
     rois.shear                                       # per-hemisphere shift + pitch
     rois.hp_marks                                    # one row per DM/DL mark
     rois.discarded                                   # entries that were not sections
+    rois.registered                                  # damaged sections placed from their scar
     insert_coords, tip_coords = rois.probe_inputs(shanks=['A', 'B'])
     d = rois.distance(cell_pos)                      # (n, 3) [ML, AP, DV] um
     in_lhy = rois.label(cell_pos, tol_um=150)
@@ -90,20 +106,21 @@ from lhy_roi_gui import launch
 # --------------------------------------------------------------------------- #
 hist_root = 'Z:/Isabel/histology/lhy_implants/'
 data_root = 'Z:/Isabel/data/lhy_implants/'
-bird = 'ROS107'
-# bird = 'LMN86'
+# bird = 'EMR41'
+# bird = 'ROS107'
+bird = 'LMN86'
 # bird = 'LIM64' 
 # bird = 'TRQ82' 
 # bird = 'LMN88'
-hist_folder = '20261009_091730_361'
-# hist_folder = '20260915_090644_980'
+# hist_folder = '20261103_091357_514'
+# hist_folder = '20261009_091730_361'
+hist_folder = '20260915_090644_980'
 # hist_folder = 'bad_model'
 # hist_folder = '20260804_091518_518'
 
 # probe shank labels, as in the anatomy sheet (shank A = smallest x in
 # channel_positions.npy).  Keys 1-8 pick the shank to trace.
-shank_labels = ['A']
-# shank_labels = ['A', 'B', 'C', 'D']
+shank_labels = ['A', 'B']
 
 # which landmark sets AP:
 #   'ac'    The anterior commissure, via section counting. This makes
@@ -258,8 +275,8 @@ display_downsample = 4
 
 # local folder for downsampled copies of the images.  Reading one full scan
 # takes several seconds; with a cache every later visit is instant.  None = off
-cache_dir = None
-# cache_dir = 'C:/temp/lhy_hist_cache/'
+# cache_dir = None
+cache_dir = 'C:/temp/lhy_hist_cache/'
 
 # semi-axes of a new ellipse, um
 default_ellipse_axes_um = (250., 200.)

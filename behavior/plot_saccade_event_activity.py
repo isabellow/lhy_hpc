@@ -50,7 +50,7 @@ save_figs_dir = "../figures/basic_neural_analysis/"
 data_file = f"{root_dir}good_session_data.npy"
 
 ''' Data params '''
-bird = 'TRQ82'  # update as needed
+bird = 'ROS107'  # update as needed
 data_dict = np.load(data_file, allow_pickle=True).item()
 session_list = data_dict[bird]['all_sessions']
 fps = 50  # Hz

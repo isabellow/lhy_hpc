@@ -37,7 +37,7 @@ Order of operations:
     Slow (spike-train features: ACG fits); only sessions without features
     are computed unless overwrite=True.
 
-2b. cluster_cells()
+2b. cluster_waveform_features
     -> waveform_analysis.cluster_waveform_features, with WF_CLUSTER_SETTINGS
     -> needs: 'wf_features_v2' (step 2), 'cluster_ids' (step 1b)
 
@@ -175,7 +175,7 @@ WF_CLUSTER_SETTINGS = dict(
     source='wf_features_v2',
     features=[
         ('stable_rate', True),       # firing rate while well recorded
-        ('max_rate', True),          # max firing rate across stable periods (default chunk = 60 sec)
+        # ('max_rate', True),          # max firing rate across stable periods (default chunk = 60 sec)
         ('cv2', False),              # irregularity of firing
         ('pk_trough_ratio', True),   # polarity, as a continuous feature
         ('width_ms', False),         # dominant phase to opposite lobe
@@ -195,7 +195,7 @@ WF_CLUSTER_SETTINGS = dict(
 # ---------------------------------------------------------------------------
 # Step 1: create the dict / add birds & sessions
 # ---------------------------------------------------------------------------
-def get_or_create_data_dict(root_dir, data_file, new_bird_ids=None):
+def get_or_create_data_dict(root_dir, data_file, new_bird_ids=None, exclude_bird_ids=None):
     '''
     Loads the existing dict (or creates a new one)
     Registers any new birds
@@ -220,9 +220,15 @@ def get_or_create_data_dict(root_dir, data_file, new_bird_ids=None):
         if bird not in data_dict:
             data_dict[bird] = {}
 
+    for bird in (exclude_bird_ids or []):
+        if bird in data_dict:
+            del data_dict[bird]
+
     bird_ids = list(data_dict.keys())
     if not bird_ids:
         raise ValueError("No birds in the dict yet! Pass new_bird_ids to add birds.")
+    else:
+        print(f"updated birds in dict: {bird_ids}")
 
     # check each bird's session folders for preprocessed data
     for bird in bird_ids:
@@ -538,24 +544,14 @@ def collect_waveform_data(data_dict, bird_ids, root_dir, overwrite=False,
 # ---------------------------------------------------------------------------
 # Step 2b: cell-type clustering
 # ---------------------------------------------------------------------------
-def cluster_cells(data_dict, overwrite=False):
-    '''
-    GMM cell-type labels for every cell, from the features collect_waveform_data
-    saved (waveform_analysis.cluster_waveform_features with WF_CLUSTER_SETTINGS).
-    Skips itself when neither the settings nor the features have changed since
-    the last run, so it is cheap to call on every pipeline run.
-    '''
-    return waveform_analysis.cluster_waveform_features(
-        data_dict, overwrite=overwrite, **WF_CLUSTER_SETTINGS)
-
-
 def recluster(overwrite=False, data_file=DATA_FILE):
     '''
     Re-cluster from the saved dict without running any other step, e.g. after
     editing WF_CLUSTER_SETTINGS. Loads the dict, clusters, saves it.
     '''
     data_dict = np.load(data_file, allow_pickle=True).item()
-    data_dict = cluster_cells(data_dict, overwrite=overwrite)
+    data_dict = waveform_analysis.cluster_waveform_features(
+        data_dict, overwrite=overwrite, **WF_CLUSTER_SETTINGS)
     np.save(data_file, data_dict)
     return data_dict
 
@@ -1077,7 +1073,8 @@ def collect_cache_shuffle_activity(data_dict, bird_ids, root_dir, overwrite=Fals
 # ---------------------------------------------------------------------------
 # Build or update the data dictionary
 # ---------------------------------------------------------------------------
-def build_or_update_session_data(new_bird_ids=None, run_pop_vectors=True,
+def build_or_update_session_data(new_bird_ids=None, exclude_bird_ids=None,
+                                    run_pop_vectors=True,
                                     get_stim_data=False, get_lhy_bounds=True,
                                     overwrite=False, overwrite_clusters=False,
                                     reuse_spike_train=False,
@@ -1105,7 +1102,7 @@ def build_or_update_session_data(new_bird_ids=None, run_pop_vectors=True,
         overwrite alone doesn't force it: refitting unchanged inputs gives the
         same labels.
     '''
-    data_dict, bird_ids = get_or_create_data_dict(ROOT_DIR, DATA_FILE, new_bird_ids)
+    data_dict, bird_ids = get_or_create_data_dict(ROOT_DIR, DATA_FILE, new_bird_ids, exclude_bird_ids)
 
     print("\n=== shank assignment / excluded shanks ===")
     data_dict = get_probe_coords_lhy.flag_excluded_cells(
@@ -1114,12 +1111,12 @@ def build_or_update_session_data(new_bird_ids=None, run_pop_vectors=True,
     np.save(DATA_FILE, data_dict)
 
     print("\n=== waveform properties ===")
-    data_dict = collect_waveform_data(data_dict, bird_ids, ROOT_DIR, overwrite=False,
+    data_dict = collect_waveform_data(data_dict, bird_ids, ROOT_DIR, overwrite=overwrite,
                                       reuse_spike_train=True)
     np.save(DATA_FILE, data_dict)
 
     print("\n=== cell-type clustering ===")
-    data_dict = cluster_cells(data_dict, overwrite=True)
+    data_dict = waveform_analysis.cluster_waveform_features(data_dict, overwrite=overwrite, **WF_CLUSTER_SETTINGS)
     np.save(DATA_FILE, data_dict)
 
     print("\n=== anatomy / channel positions ===")
@@ -1158,7 +1155,9 @@ def build_or_update_session_data(new_bird_ids=None, run_pop_vectors=True,
 
 if __name__ == "__main__":
     # Example: add a couple of new birds to an existing (or new) struct
-    build_or_update_session_data(new_bird_ids=None, overwrite=False)
+    build_or_update_session_data(new_bird_ids=None,
+                                    exclude_bird_ids=['PRL142'], 
+                                    overwrite=False)
 
 #     # Example: just pick up new sessions for birds already in the dict
 #     build_or_update_session_data(new_bird_ids=None)

@@ -64,6 +64,26 @@ The JSON stores raw image geometry only, in full-resolution pixels:
 Brain coordinates are derived at load time, so changing the thickness, the AC
 reference, the DV convention or a flip flag never means redrawing anything.
 
+DAMAGED SECTIONS
+----------------
+A section whose dorsal surface cannot be trusted (torn, folded, badly mounted)
+has no usable DV, and one with no usable midline has no ML either.  Two ways
+to handle one:
+
+  * leave it completely unannotated (no y / n / ?, no ellipse).  It keeps its
+    step in the AP series and the LHy of its reviewed neighbours is extended
+    across it.
+  * trace the probe scar and draw the LHy ellipse, and NOTHING ELSE (no
+    surface; the midline is optional).  The section is then placed by
+    registering its scar on the track fitted to the intact sections: the scar
+    has to lie on that track, which fixes where the section sits and how it is
+    rotated, and the ellipse follows rigidly.  Set the 'flipped' box as usual
+    -- a line cannot tell a section from its mirror image.  See
+    register_section_to_track; rois.registered lists what was placed this way.
+
+Never draw a surface you do not trust: it puts a wrong DV on that section's
+scar, which then biases the track fit for every section.
+
 COORDINATE CONVENTIONS  (match get_probe_coords_lhy.py: [ML, AP, DV] in um)
 ---------------------------------------------------------------------------
 ML : signed distance from the section's midline, + = implanted hemisphere,
@@ -833,6 +853,156 @@ def resample_polyline_px(points_px, geom, step_um=20.0):
 
 
 # --------------------------------------------------------------------------- #
+#  DAMAGED SECTIONS: REGISTRATION ON THE PROBE TRACK                           #
+# --------------------------------------------------------------------------- #
+
+def fit_track_line(points):
+    """
+    Total-least-squares line through (n, 3) [ML, AP, DV] points.  Returns
+    (centroid, unit direction), the direction pointing ventrally.
+    """
+    p = np.asarray(points, float)
+    c = p.mean(0)
+    _, _, vt = np.linalg.svd(p - c, full_matrices=False)
+    d = vt[0]
+    return c, (d if d[2] >= 0 else -d)
+
+
+def _polyline_um(points_px, px, step_um=10.0):
+    """Evenly spaced points (um, image axes) along a polyline given in pixels."""
+    p = np.asarray(points_px, float) * px
+    if len(p) < 2:
+        return p, 0.0
+    seg = np.sqrt((np.diff(p, axis=0) ** 2).sum(1))
+    s = np.concatenate([[0], np.cumsum(seg)])
+    if s[-1] == 0:
+        return p[:1], 0.0
+    t = np.linspace(0, s[-1], max(2, int(np.ceil(s[-1] / step_um)) + 1))
+    return np.column_stack([np.interp(t, s, p[:, 0]),
+                            np.interp(t, s, p[:, 1])]), float(s[-1])
+
+
+def register_section_to_track(section, lines, ap_section, half_step_um,
+                              inplane_scale=1.0, implant_sign=1,
+                              min_scar_um=60.0):
+    """
+    Place a damaged section in brain coordinates from its probe scar alone.
+
+    The scar traced on the section must lie on the track fitted to the intact
+    sections.  That track crosses this section's slab of AP along a known
+    segment in (ML, DV), so:
+
+      * with NO midline, the section is moved and rotated until its scar lies
+        on that segment: the scar's direction gives the rotation, its midpoint
+        the position.  The image is assumed to be roughly dorsal-up (the scar's
+        ventral end is the one lower in the image).
+      * with a midline but no surface, the midline keeps the orientation and
+        ML, and only the DV zero is taken from the scar.  ml_resid_um then
+        reports how far the scar's own ML is from the track -- a free check.
+
+    Either way the result is rigid, so DV on a registered section is the
+    track's DV carried across the section as if the surface above it were flat
+    and level.  That is good near the scar and degrades with distance from it.
+    Mirror images cannot be told apart from a line: the section's 'flipped'
+    flag and implant_sign are applied exactly as on an intact section.
+
+    section      : the section dict (scars, pixel_size_um, flipped, ...)
+    lines        : {shank: dict(c, d, t_lo, t_hi)} -- each shank's fitted line
+                   c + t * d in [ML, AP, DV], with AP in the same frame as
+                   ap_section, and the t range from the insertion to the tip
+    ap_section   : this section's AP in that frame
+    half_step_um : half the AP thickness of one section step
+
+    Returns (SectionGeometry, info dict).  Raises ValueError when the section
+    cannot be registered; the message says why.
+    """
+    if section.get('pixel_size_um') is None:
+        raise ValueError('section has no pixel size')
+    px = np.asarray(section['pixel_size_um'], float).ravel()
+    px = (px if px.size == 2 else np.repeat(px[0], 2)) * inplane_scale
+
+    # the longest scar on this section that belongs to a fitted shank
+    best = None
+    for scar in section.get('scars') or []:
+        sh = scar.get('shank', 'A')
+        if sh not in lines:
+            continue
+        pts, length = _polyline_um(scar['points_px'], px)
+        if best is None or length > best[2]:
+            best = (sh, pts, length)
+    if best is None:
+        raise ValueError('no scar on this section belongs to a shank with a '
+                         'fitted track (trace that shank on at least two '
+                         'intact sections)')
+    shank, pts, length = best
+    c, d = lines[shank]['c'], lines[shank]['d']
+    if abs(d[1]) < 1e-6:
+        raise ValueError('the track of shank %s runs within the section plane, '
+                         'so a section cannot be located along it' % shank)
+
+    # the part of the track inside this section's slab, between the insertion
+    # and the tip
+    t_mid = (ap_section - c[1]) / d[1]
+    dt = half_step_um / abs(d[1])
+    lo = max(t_mid - dt, lines[shank]['t_lo'])
+    hi = min(t_mid + dt, lines[shank]['t_hi'])
+    if hi <= lo:
+        raise ValueError('the fitted track of shank %s does not pass through '
+                         'this section (check its place in the cutting order, '
+                         'or the shank label on the scar)' % shank)
+    target = c + 0.5 * (lo + hi) * d                     # [ML, AP, DV]
+    inplane = np.array([d[0], d[2]])
+    expected_len = (hi - lo) * np.linalg.norm(inplane)
+    g = inplane / np.linalg.norm(inplane)                # (ML, DV), DV >= 0
+
+    m = pts.mean(0)
+    sigma = implant_sign * (-1 if section.get('flipped') else 1)
+    info = OrderedDict([('shank', shank), ('mode', None),
+                        ('scar_len_um', length), ('expected_len_um', expected_len),
+                        ('track_ml_um', target[0]), ('track_dv_um', target[2]),
+                        ('rotation_deg', np.nan), ('ml_resid_um', np.nan)])
+
+    if section.get('midline_px') is None:
+        if length < min_scar_um:
+            raise ValueError('the scar is only %.0f um long, too short to give '
+                             'the orientation of the section' % length)
+        _, _, vt = np.linalg.svd(pts - m, full_matrices=False)
+        s_dir = vt[0]
+        if abs(s_dir[1]) < 0.2:
+            raise ValueError('the scar runs almost horizontally in the image, '
+                             'so which end is dorsal is ambiguous')
+        if s_dir[1] < 0:                                 # image-down = ventral
+            s_dir = -s_dir
+        # find dv_hat such that  s_dir = sigma*g_ml * perp(dv_hat) + g_dv * dv_hat
+        # with perp(v) = [v_y, -v_x], as in SectionGeometry
+        th = np.arctan2(sigma * g[0], g[1])
+        rot = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+        dv_hat = rot @ s_dir
+        ml_hat = sigma * np.array([dv_hat[1], -dv_hat[0]])
+        origin = m - target[0] * ml_hat - target[2] * dv_hat
+        info['mode'] = 'scar'
+    else:
+        base = SectionGeometry(section, inplane_scale, dv_mode='midline',
+                               implant_sign=implant_sign)
+        ml, u = base.px_to_brain(pts / px)
+        dv_hat = base.dv_hat
+        origin = base.origin + (float(np.mean(u)) - target[2]) * dv_hat
+        info['mode'] = 'midline+scar'
+        info['ml_resid_um'] = float(np.mean(ml)) - target[0]
+    info['rotation_deg'] = float(np.rad2deg(np.arctan2(dv_hat[0], dv_hat[1])))
+
+    # a virtual midline whose dorsal handle sits at ML = 0, DV = 0: with
+    # dv_mode='midline' an ordinary SectionGeometry then does the rest
+    virtual = dict(section)
+    virtual['midline_px'] = [list(origin / px), list((origin + 1000.0 * dv_hat) / px)]
+    virtual['surface_px'] = None
+    geom = SectionGeometry(virtual, inplane_scale, dv_mode='midline',
+                           implant_sign=implant_sign)
+    geom.registered = True
+    return geom, info
+
+
+# --------------------------------------------------------------------------- #
 #  SERIES (AP, HEMISPHERE)                                                     #
 # --------------------------------------------------------------------------- #
 
@@ -933,6 +1103,12 @@ class LHyROIs(object):
     discarded: keys of entries marked as not being sections at all (detritus
                that was imaged by mistake); they are left out of everything
                above and take no place in the AP series
+    registered: DataFrame, one row per damaged section that was placed by
+               registering its scar on the fitted track (see
+               register_section_to_track).  Their ellipses are in `rois` with
+               registered = True; their scars are NOT in `scars`, because a
+               scar that was put on the track by construction says nothing
+               about where the track is
     """
 
     def __init__(self, ann, dv_mode='local', ref_ml_um=None, n_boundary=180,
@@ -960,6 +1136,7 @@ class LHyROIs(object):
         self.discarded = []
         pieces = piece_labels(ann)
         sec_rows, roi_rows, scar_rows, hp_rows, ac_rows = [], [], [], [], []
+        pending = []        # damaged sections to place from their scar
         for key, s in ann['sections'].items():
             if s.get('superseded'):
                 if s.get('ellipses') or s.get('scars') or s.get('dmdl_px'):
@@ -1003,7 +1180,15 @@ class LHyROIs(object):
                                         side=1 if m >= 0 else -1,
                                         ml_um=float(m), dv_um=float(d)))
             piece, n_pieces = pieces.get(key, (1, 1))
-            sec_rows.append(dict(
+            # A damaged section annotated with a scar and an ellipse but with
+            # no usable DV (no midline at all, or a midline and no surface) is
+            # placed afterwards, once the track has been fitted.
+            no_dv = (geom is not None and dv_mode != 'midline'
+                     and geom.surface_ml is None)
+            wants_reg = (bool(s.get('scars')) and bool(s.get('ellipses'))
+                         and s.get('pixel_size_um') is not None
+                         and (s.get('midline_px') is None or no_dv))
+            row = dict(
                 key=key, slide=s['slide'], region=s['region'],
                 hp_width_um=width, ap_hp_um=np.nan, ap_hp_sd_um=np.nan,
                 piece_group=s.get('piece_group'), piece=piece, n_pieces=n_pieces,
@@ -1014,31 +1199,25 @@ class LHyROIs(object):
                 has_surface=bool(s.get('surface_px')),
                 n_ellipses=len(s.get('ellipses', [])),
                 n_scars=len(s.get('scars', [])),
-                geometry_error=why))
+                registered=False,
+                geometry_error=why)
+            sec_rows.append(row)
+            if wants_reg:
+                pending.append(dict(key=key, s=s, ap_rel=ap_rel, ap_abs=ap_abs,
+                                    geom=geom, why=why, row=row,
+                                    n_pieces=n_pieces))
 
             if geom is None:
-                if s.get('ellipses') or s.get('scars'):
+                if (s.get('ellipses') or s.get('scars')) and not wants_reg:
                     extra = ('  Every piece of a broken section needs its own '
                              'midline and surface: pixel distances do not carry '
                              'across pieces.' if n_pieces > 1 else '')
                     warnings.warn('%s: annotations skipped -- %s%s' % (key, why, extra))
                 continue
 
-            for j, e in enumerate(s.get('ellipses', [])):
-                c_ml, c_dv = geom.px_to_brain(np.asarray(e['center_px'], float))
-                b_ml, b_dv = geom.px_to_brain(ellipse_boundary_px(e, n_boundary))
-                axes_um = np.asarray(e['axes_px'], float) * geom.px.mean()
-                if np.any(np.isnan(b_dv)):
-                    warnings.warn('%s ellipse %d: DV undefined for part of the '
-                                  'boundary (surface polyline does not span its '
-                                  'ML range?)' % (key, j))
-                roi_rows.append(dict(
-                    key=key, ellipse=j, section_index=s['section_index'],
-                    lhy=s['lhy'], ap_from_ac_um=ap_rel, ap_um=ap_abs,
-                    center_ml_um=c_ml[0], center_dv_um=c_dv[0],
-                    semi_major_um=axes_um.max(), semi_minor_um=axes_um.min(),
-                    boundary=np.column_stack([b_ml, np.full(b_ml.shape, ap_abs),
-                                              b_dv])))
+            if not wants_reg:
+                roi_rows += self._ellipse_rows(key, s, geom, ap_rel, ap_abs,
+                                               n_boundary)
 
             for j, scar in enumerate(s.get('scars', [])):
                 pts = resample_polyline_px(scar['points_px'], geom, scar_step_um)
@@ -1048,6 +1227,8 @@ class LHyROIs(object):
                                           trace=j, section_index=s['section_index'],
                                           ml_um=m, ap_um=ap_abs,
                                           ap_from_ac_um=ap_rel, dv_um=d))
+
+        self._register_pending(pending, scar_rows, roi_rows, n_boundary)
 
         self.sections = pd.DataFrame(sec_rows)
         self.rois = pd.DataFrame(roi_rows)
@@ -1075,6 +1256,120 @@ class LHyROIs(object):
         if len(self.rois) and self.rois['ap_um'].isna().all():
             warnings.warn('AP is NaN everywhere: set section_thickness_um, the '
                           'AC section and ac_ap_um (or use ap_ref="ac")')
+
+    # ------------------------------------------------- ellipses / damage -- #
+    def _ellipse_rows(self, key, s, geom, ap_rel, ap_abs, n_boundary,
+                      registered=False):
+        """One row of self.rois per ellipse on a section."""
+        rows = []
+        for j, e in enumerate(s.get('ellipses', [])):
+            c_ml, c_dv = geom.px_to_brain(np.asarray(e['center_px'], float))
+            b_ml, b_dv = geom.px_to_brain(ellipse_boundary_px(e, n_boundary))
+            axes_um = np.asarray(e['axes_px'], float) * geom.px.mean()
+            if np.any(np.isnan(b_dv)):
+                warnings.warn('%s ellipse %d: DV undefined for part of the '
+                              'boundary (surface polyline does not span its '
+                              'ML range?)' % (key, j))
+            rows.append(dict(
+                key=key, ellipse=j, section_index=s['section_index'],
+                lhy=s['lhy'], ap_from_ac_um=ap_rel, ap_um=ap_abs,
+                center_ml_um=c_ml[0], center_dv_um=c_dv[0],
+                semi_major_um=axes_um.max(), semi_minor_um=axes_um.min(),
+                registered=bool(registered),
+                boundary=np.column_stack([b_ml, np.full(b_ml.shape, ap_abs),
+                                          b_dv])))
+        return rows
+
+    def _section_frame_tracks(self, scar_rows):
+        """
+        Each shank's track fitted to the scars on the INTACT sections, with AP
+        counted in section steps (ap_sign * section_index * step) so that it
+        exists whether or not the AC reference is set, and is untouched by the
+        AP anchor.  Returns ({shank: dict(c, d, t_lo, t_hi)}, ap_of, half_step);
+        t_lo / t_hi are the insertion (DV = 0) and the deepest traced point.
+        """
+        thick = self.series.get('section_thickness_um')
+        if thick is None:
+            return {}, None, np.nan
+        step = (float(thick) * float(self.series['section_interval'])
+                * float(self.series['ap_scale']))
+        sgn = float(self.series['ap_sign'])
+
+        def ap_of(section_index):
+            return sgn * float(section_index) * step
+
+        by_shank = {}
+        for r in scar_rows:
+            if np.isfinite(r['ml_um']) and np.isfinite(r['dv_um']):
+                by_shank.setdefault(r['shank'], []).append(
+                    (r['ml_um'], ap_of(r['section_index']), r['dv_um'],
+                     r['section_index']))
+        lines = {}
+        for sh, rows in by_shank.items():
+            a = np.asarray(rows, float)
+            if len(np.unique(a[:, 3])) < 2:
+                continue              # one section: no AP slope to follow
+            c, d = fit_track_line(a[:, :3])
+            if d[2] < 1e-6:
+                continue
+            t = (a[:, :3] - c) @ d
+            lines[sh] = dict(c=c, d=d, t_lo=float(-c[2] / d[2]),
+                             t_hi=float(t[np.argmax(a[:, 2])]))
+        return lines, ap_of, abs(step) / 2.0
+
+    def _register_pending(self, pending, scar_rows, roi_rows, n_boundary):
+        """
+        Place the damaged sections (scar + ellipse, no usable DV) by
+        registering each one's scar on the track fitted to the intact
+        sections, and add their ellipses to roi_rows.
+        """
+        cols = ['key', 'section_index', 'shank', 'mode', 'scar_len_um',
+                'expected_len_um', 'track_ml_um', 'track_dv_um',
+                'rotation_deg', 'ml_resid_um']
+        reg_rows = []
+        if pending:
+            lines, ap_of, half = self._section_frame_tracks(scar_rows)
+        for p in pending:
+            key, s = p['key'], p['s']
+            geom, info = None, None
+            if ap_of is None:
+                why = 'section_thickness_um is not set'
+            elif s.get('section_index') is None:
+                why = 'the section is not in the AP series'
+            else:
+                try:
+                    geom, info = register_section_to_track(
+                        s, lines, ap_of(s['section_index']), half,
+                        inplane_scale=self.series['inplane_scale'],
+                        implant_sign=self.implant_sign or 1)
+                except ValueError as err:
+                    why = str(err)
+            if geom is None:
+                # same outcome as before registration existed, plus the reason
+                if p['geom'] is None:
+                    warnings.warn('%s: annotations skipped -- %s, and it could '
+                                  'not be registered on the probe track: %s'
+                                  % (key, p['why'], why))
+                else:
+                    warnings.warn('%s: no surface, and it could not be '
+                                  'registered on the probe track: %s' % (key, why))
+                    roi_rows += self._ellipse_rows(key, s, p['geom'], p['ap_rel'],
+                                                   p['ap_abs'], n_boundary)
+                continue
+            self.geoms[key] = geom
+            p['row']['registered'] = True
+            p['row']['geometry_error'] = ''
+            roi_rows += self._ellipse_rows(key, s, geom, p['ap_rel'], p['ap_abs'],
+                                           n_boundary, registered=True)
+            info = OrderedDict([('key', key),
+                                ('section_index', s['section_index'])]
+                               + list(info.items()))
+            reg_rows.append(info)
+        self.registered = pd.DataFrame(reg_rows, columns=cols)
+        if reg_rows:
+            warnings.warn('%d damaged section(s) placed by registering the scar '
+                          'on the fitted track (see rois.registered): %s'
+                          % (len(reg_rows), [r['key'] for r in reg_rows]))
 
     # -------------------------------------------------------- AP anchor ---- #
     def _anchor_on_hp(self):

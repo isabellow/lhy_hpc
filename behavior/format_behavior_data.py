@@ -260,7 +260,7 @@ def get_checks_refined(count_data, seed_struct, n_total_frames, dt=0.02,
     as well as the perch ID for each check
     
     Define a check window as in SC, EM 2024
-    - 250 ms before check onset to 250 ms after check offset
+    - 240 ms before check onset to 240 ms after check offset
     - truncated to avoid other interactions
     - exclude checks > 1.5 sec (approximation of other non-check interactions)
 
@@ -597,15 +597,19 @@ def get_visits_raw(count_data, exclude_feeders=True,
             visit_site_idx.astype(int))
 
 def get_visits_refined(count_data, n_total_frames, dt=0.02,
-                        exclude_feeders=True, feeder_perches=np.asarray([84, 85, 86, 87])):
+                        exclude_feeders=True, feeder_perches=np.asarray([84, 85, 86, 87]),
+                        window=(-0.5, 0.5)):
     '''
     Visits are perch interactions without eating or site interaction
 
     Returns visit onset and offset times, 
     as well as the perch ID for each visit
 
-    Define a visit window as in SC, EM 2024
-    +/- 500 ms from perch arrival, truncated to avoid other interactions
+    Define a visit window relative to perch arrival, truncated to avoid other interactions.
+
+    window : tuple of floats (start, end)
+        seconds relative to perch arrival; start is normally negative.
+        window=(-0.5, 0.5) reproduces visits as defined in SC, EM 2024
     '''
     # get all perch interactions
     all_perch_start = count_data['newPerch']
@@ -632,14 +636,15 @@ def get_visits_refined(count_data, n_total_frames, dt=0.02,
         elif any(start_idx & end_idx):
             visits[i] = False        
 
-    # 1000ms window around visit onset, avoiding other events
-    t_window = 0.5/dt
+    # window around perch arrival, avoiding other events
+    w_start = window[0]/dt
+    w_end = window[1]/dt
     visit_onsets = np.asarray([])
     visit_offsets = np.asarray([])
     for i, visit_t in enumerate(all_perch_start):
         if visits[i]:
-            visit_start = visit_t - t_window
-            visit_end = visit_t + t_window
+            visit_start = visit_t + w_start
+            visit_end = visit_t + w_end
 
             # check for overlap with other events
             if i > 0:
@@ -1435,6 +1440,15 @@ def get_head_speed(head_pos, fps=50, smooth_sig=SACCADE_PARAMS['lin_smooth_sig']
     '''Linear head speed (pose units/s), from a gaussian derivative of position.'''
     vel = gaussian_filter1d(head_pos, smooth_sig, axis=0, order=1) * fps
     return np.linalg.norm(vel, axis=1)
+
+def get_foot_speed(data_dir, vel_file='posture_vel_smooth.npy'):
+    '''
+    Foot speed in every frame: magnitude of the mean velocity of the two foot
+    keypoints (10, 14), as in count_arena_interactions / get_beak_site_touches.
+    Same units as vel_file.
+    '''
+    smooth_vel = np.load(f'{data_dir}{vel_file}')     # frames x keypoints x xyz
+    return np.sqrt(np.sum(np.mean(smooth_vel[:, [10, 14]], axis=1) ** 2, axis=1))
 
 
 def get_head_angular_speed(head_axes, fps=50,

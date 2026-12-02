@@ -29,8 +29,10 @@ Dependencies
 
 import os
 import sys
+import threading
 import warnings
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pyqtgraph as pg
@@ -670,7 +672,13 @@ def apply_slide_layout(ann, slides, auto_order=True, only_slide=None,
 
 
 class ImageCache(object):
-    """Reads section images, downsamples for display, caches in RAM and disk."""
+    """
+    Reads section images, downsamples for display, caches in RAM and disk.
+
+    prefetch(fname) starts reading an image on a background thread, so it is
+    usually ready by the time get(fname) asks for it.  Only one file is read
+    in the background at a time.
+    """
 
     def __init__(self, hist_dir, downsample=4, cache_dir=None, max_items=3):
         self.hist_dir = hist_dir
@@ -678,11 +686,49 @@ class ImageCache(object):
         self.cache_dir = cache_dir
         self.max_items = max_items
         self._mem = OrderedDict()
+        self._lock = threading.Lock()           # guards _mem and _pending
+        self._pending = {}                      # fname -> Future of a prefetch
+        self._worker = ThreadPoolExecutor(max_workers=1)
 
     def get(self, fname):
-        if fname in self._mem:
-            self._mem.move_to_end(fname)
-            return self._mem[fname]
+        # if this file is being prefetched, wait for that read to finish
+        # rather than starting a second read of the same file
+        with self._lock:
+            future = self._pending.get(fname)
+        if future is not None:
+            try:
+                future.result()
+            except Exception:
+                pass                            # fall through and read it here
+
+        with self._lock:
+            if fname in self._mem:
+                self._mem.move_to_end(fname)
+                return self._mem[fname]
+        out = self._load(fname)
+        self._remember(fname, out)
+        return out
+
+    def prefetch(self, fname):
+        """Start loading fname in the background, unless it is already here."""
+        with self._lock:
+            if fname in self._mem or fname in self._pending:
+                return
+            self._pending[fname] = self._worker.submit(self._prefetch_job, fname)
+
+    def stop(self):
+        """Drop any prefetch that has not started yet (call on quit)."""
+        self._worker.shutdown(wait=False, cancel_futures=True)
+
+    def _prefetch_job(self, fname):
+        try:
+            self._remember(fname, self._load(fname))
+        finally:
+            with self._lock:
+                self._pending.pop(fname, None)
+
+    def _load(self, fname):
+        """(display image, full-res shape, pixel size) from disk cache or file."""
         out = self._from_disk_cache(fname)
         if out is None:
             path = os.path.join(self.hist_dir, fname)
@@ -692,13 +738,29 @@ class ImageCache(object):
             out = (_block_mean(arr, self.ds), tuple(arr.shape[:2]), px)
             del arr
             self._to_disk_cache(fname, out)
-        self._mem[fname] = out
-        while len(self._mem) > self.max_items:
-            self._mem.popitem(last=False)
         return out
 
+    def _remember(self, fname, out):
+        with self._lock:
+            self._mem[fname] = out
+            self._mem.move_to_end(fname)
+            while len(self._mem) > self.max_items:
+                self._mem.popitem(last=False)
+
     def _cache_path(self, fname):
-        return os.path.join(self.cache_dir, '%s.ds%d.npz' % (fname, self.ds))
+        # one subfolder per image folder, named after its last two parts
+        # (e.g. ROS107_20261009_091730_361), because every bird's files have
+        # the same names
+        parts = os.path.normpath(os.path.abspath(self.hist_dir)).split(os.sep)
+        folder = '_'.join(parts[-2:]).replace(':', '')
+        return os.path.join(self.cache_dir, folder,
+                            '%s.ds%d.npz' % (fname, self.ds))
+
+    def _source_id(self, fname):
+        """Full path, size and modification time of the original image."""
+        path = os.path.abspath(os.path.join(self.hist_dir, fname))
+        st = os.stat(path)
+        return path, int(st.st_size), int(st.st_mtime)
 
     def _from_disk_cache(self, fname):
         if not self.cache_dir:
@@ -706,18 +768,33 @@ class ImageCache(object):
         p = self._cache_path(fname)
         if not os.path.exists(p):
             return None
-        z = np.load(p)
-        px = tuple(z['px']) if np.all(np.isfinite(z['px'])) else None
-        return z['img'], tuple(int(v) for v in z['full_shape']), px
+        try:
+            with np.load(p) as z:
+                # only use the copy if it was made from this exact file;
+                # older cache files have no 'source' and are ignored
+                if 'source' not in z.files:
+                    return None
+                saved = (str(z['source']), int(z['source_size']),
+                         int(z['source_mtime']))
+                if saved != self._source_id(fname):
+                    return None
+                px = tuple(z['px']) if np.all(np.isfinite(z['px'])) else None
+                return (z['img'], tuple(int(v) for v in z['full_shape']), px)
+        except Exception as err:
+            warnings.warn('ignoring unreadable cache file %s: %s' % (p, err))
+            return None
 
     def _to_disk_cache(self, fname, out):
         if not self.cache_dir:
             return
         try:
-            os.makedirs(self.cache_dir, exist_ok=True)
+            p = self._cache_path(fname)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
             img, shape, px = out
-            np.savez(self._cache_path(fname), img=img, full_shape=shape,
-                     px=np.asarray(px if px else (np.nan, np.nan)))
+            source, size, mtime = self._source_id(fname)
+            np.savez(p, img=img, full_shape=shape,
+                     px=np.asarray(px if px else (np.nan, np.nan)),
+                     source=source, source_size=size, source_mtime=mtime)
         except OSError as err:
             warnings.warn('could not write image cache: %s' % err)
 
@@ -1488,6 +1565,15 @@ class LHyROIGUI(QtWidgets.QMainWindow):
         self._refresh_panel()
         self._refresh_list()
         self.view.setFocus()
+        self._prefetch_next()
+
+    def _prefetch_next(self):
+        """Start loading the next section's image while this one is annotated."""
+        if self.cur + 1 >= len(self.keys):
+            return
+        nxt = self.ann['sections'][self.keys[self.cur + 1]]
+        if nxt.get('source') != 'slide_crop':     # overview crops load differently
+            self.images.prefetch(nxt['file'])
 
     def next_unreviewed(self):
         n = len(self.keys)
@@ -2198,6 +2284,7 @@ class LHyROIGUI(QtWidgets.QMainWindow):
             self._pull_items()
         if self.dirty:
             self.save()
+        self.images.stop()
         QtWidgets.QApplication.instance().removeEventFilter(self)
         super(LHyROIGUI, self).closeEvent(ev)
 

@@ -3,6 +3,7 @@ from scipy import stats
 from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import linear_sum_assignment
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MultipleLocator
 
 import sys
 sys.path.append("..//utils/")
@@ -10,7 +11,7 @@ sys.path.append("..//stim/")
 sys.path.append("..//neural/")
 from format_waveform_data import pop_normalize
 from cell_filters import filter_cells, apply_cell_filter
-from format_behavior_data import (load_behavior_data, get_retrieve_ints,
+from format_behavior_data import (get_saccades, get_foot_speed, load_behavior_data, get_retrieve_ints,
                                   get_expectation_status, SITE_BAITED, SITE_CACHED)
 
 '''
@@ -59,16 +60,20 @@ min_retrievals = 3 # per retrieval type, per session
 #             itself, first half vs last half of the session (by onset frame)
 time_match = 'same'
 time_match_window = 120 # seconds
-same_type = 'cached' # 'cached' or 'baited'; only used when time_match = 'same'
+same_type = 'baited' # 'cached' or 'baited'; only used when time_match = 'same'
 if time_match not in (None, 'window', 'paired', 'same'):
     raise ValueError("time_match must be None, 'window', 'paired' or 'same'")
+
+# plot head kinematics below the neural activity (mean +/- SEM across retrievals)
+plot_behavior = True
+behavior_names = ['foot speed', 'head °/s', 'beak z'] # foot speed, angular head speed, beak height
 
 # window to take around retrieval onset
 pre_onset = 1  # seconds
 post_onset = 1 # seconds
 pre_frames = int(pre_onset/dt)
 post_frames = int(post_onset/dt)
-time_points_seconds = np.arange(-pre_frames, post_frames) * dt
+time_points_seconds = np.arange(-pre_frames, post_frames + 1) * dt # includes both -pre_onset and +post_onset
 sigma_frames = 1 # Gaussian smoothing of each cell's PSTH, in frames
 
 ''' Fig params '''
@@ -88,6 +93,7 @@ else:
 
 ''' Collect retrieval-aligned activity for every cell '''
 all_psth = [[], []]  # per curve: list of (n_cells, n_window_frames) arrays, one per session
+all_behavior = [[], []] # per curve: (n_events, n_vars, n_window_frames) arrays, one per session
 n_events = [0, 0]    # per curve: total retrievals
 n_sessions = 0
 for bird in data_dict.keys():
@@ -119,7 +125,7 @@ for bird in data_dict.keys():
         status, _ = get_expectation_status(count_data, seed_struct, ret_on, ret_site)
 
         # remove retrievals whose window falls outside the session
-        in_session = (ret_on - pre_frames >= 0) & (ret_on + post_frames <= n_frames)
+        in_session = (ret_on - pre_frames >= 0) & (ret_on + post_frames < n_frames)
         cached_on = ret_on[in_session & (status == SITE_CACHED)]
         baited_on = ret_on[in_session & (status == SITE_BAITED)]
 
@@ -152,34 +158,72 @@ for bird in data_dict.keys():
 
         ''' Average onset-aligned activity across retrievals, for each cell '''
         for i in range(2):
-            psth = np.mean([norm_fr[:, on-pre_frames:on+post_frames] for on in curve_on[i]], axis=0)
+            psth = np.mean([norm_fr[:, on-pre_frames:on+post_frames+1] for on in curve_on[i]], axis=0)
             all_psth[i].append(psth) # save across sessions/birds
             n_events[i] += curve_on[i].shape[0]
+
+        ''' Head kinematics around each retrieval '''
+        if plot_behavior:
+            _, _, kin = get_saccades(data_dir, count_data, fps=fps, return_kinematics=True)
+            behavior = np.stack([get_foot_speed(data_dir), kin['ang_speed'], kin['beak_pos'][:, 2]]) # vars x frames
+            if behavior.shape[1] < n_frames: # pose ends before the spike data: pad with nan
+                print(f'  warning! pose has {behavior.shape[1]} frames, aligned_spikes has {n_frames}')
+                behavior = np.pad(behavior, ((0, 0), (0, n_frames - behavior.shape[1])), constant_values=np.nan)
+            for i in range(2):
+                all_behavior[i].append(np.stack([behavior[:, on-pre_frames:on+post_frames+1] for on in curve_on[i]]))
         n_sessions += 1
 
 # cells x time, smoothed
 all_psth = [gaussian_filter1d(np.vstack(psth), sigma_frames, axis=1) for psth in all_psth]
 n_cells = all_psth[0].shape[0]
+if plot_behavior:
+    all_behavior = [np.concatenate(beh) for beh in all_behavior] # events x vars x time
 
 ''' Plot the average/sem retrieval response across cells '''
-f, ax = plt.subplots(1, 1, figsize=(4, 4))
+if plot_behavior:
+    f, axs = plt.subplots(4, 1, figsize=(4, 7), sharex=True,
+                          gridspec_kw=dict(height_ratios=[3, 1, 1, 1]))
+else:
+    f, axs = plt.subplots(1, 1, figsize=(4, 4))
+    axs = [axs]
+ax = axs[0]
 for psth, color, name, n in zip(all_psth, curve_colors, curve_names, n_events):
     avg = np.mean(psth, axis=0)
     sem = stats.sem(psth, axis=0)
     ax.plot(time_points_seconds, avg, color=color, lw=1, zorder=1, label=f'{name} ({n} retrievals)')
     ax.fill_between(time_points_seconds, avg+sem, avg-sem, color=color, lw=0, alpha=0.4)
 
-# vertical line at retrieval onset
-ax.axvline(0, color='xkcd:gray', linestyle='dashed', lw=0.5)
+# behavior: mean +/- SEM across retrievals (nan = no tracking), same colors as the neural curves
+if plot_behavior:
+    for v, name in enumerate(behavior_names):
+        a = axs[v + 1]
+        for beh, color in zip(all_behavior, curve_colors):
+            with np.errstate(all='ignore'): # frames with no tracking in any event
+                avg = np.nanmean(beh[:, v], axis=0)
+                sem = np.nanstd(beh[:, v], axis=0, ddof=1) / np.sqrt(np.sum(~np.isnan(beh[:, v]), axis=0))
+            a.plot(time_points_seconds, avg, color=color, lw=1, zorder=1)
+            a.fill_between(time_points_seconds, avg+sem, avg-sem, color=color, lw=0, alpha=0.4)
+        # minimal y axis: 0 and one round number at or below the top
+        a.set_ylim(bottom=min(0, a.get_ylim()[0]))
+        mag = 10 ** np.floor(np.log10(a.get_ylim()[1]))
+        y_top = np.floor(a.get_ylim()[1] / mag) * mag
+        a.set_yticks([0, y_top])
+        a.set_yticklabels(['0', f'{y_top:g}'])
+        a.set_ylabel(name, size=axis_label)
 
-# formatting
-ax.spines['right'].set_visible(False)
-ax.spines['top'].set_visible(False)
-ax.tick_params(labelsize=tick_label)
-ax.set_xlabel('time from retrieval onset (sec.)', size=axis_label)
+# vertical line at retrieval onset, and formatting for every panel
+for a in axs:
+    a.axvline(0, color='xkcd:gray', linestyle='dashed', lw=0.5)
+    a.spines['right'].set_visible(False)
+    a.spines['top'].set_visible(False)
+    a.tick_params(labelsize=tick_label)
+axs[-1].set_xlabel('time from retrieval onset (sec.)', size=axis_label)
+ax.set_xlim(time_points_seconds[0], time_points_seconds[-1]) # shared by all panels
+ax.xaxis.set_major_locator(MultipleLocator(0.5)) # a tick every 0.5 s
 ax.set_ylabel('normalized FR (SD)', size=axis_label)
 ax.set_title(f'all cells (N = {n_cells}, {n_sessions} sessions)', fontsize=title_size)
 ax.legend(frameon=False, fontsize=tick_label)
+f.align_ylabels(axs)
 
 plt.show()
 save_name = {None: 'cached_baited', 'window': 'cached_baited_time_match',

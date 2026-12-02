@@ -70,7 +70,7 @@ import warnings
 from collections import OrderedDict
 
 import numpy as np
-from matplotlib.colors import to_hex
+from matplotlib.colors import to_hex, to_rgb
 
 try:
     from scipy.ndimage import gaussian_filter1d, uniform_filter1d
@@ -122,7 +122,7 @@ def add_repo_to_path(repo_root=None):
 # drawn so no annotated event silently disappears from the video, but have no
 # hotkey and only appear in the legend when there are any (optional=True).
 EVENT_SPEC = OrderedDict([
-    ('feeder',            dict(key='f', color=to_hex('xkcd:scarlet'),
+    ('feeder',            dict(key='f', color=to_hex('xkcd:blue'),
                                label='feeder')),
     ('eat',               dict(key='e', color='#006666',
                                label='eating')),
@@ -140,10 +140,27 @@ EVENT_SPEC = OrderedDict([
                                label='retrieve (unscored)', optional=True)),
     ('check_unscored',    dict(key=None, color=to_hex('xkcd:grey'),
                                label='check (unscored)', optional=True)),
+    # detected MUA events (remote activation), passed in via launch(mua_events=)
+    ('mua',               dict(key='m', color=to_hex('xkcd:scarlet'),
+                               label='MUA event', optional=True)),
 ])
 
 # left-axis width, shared by the ethogram and the heatmap so they line up
 AXIS_WIDTH = 96
+
+# heatmap bottom-axis height, fixed so the cell-type bar's rows line up with it
+BOTTOM_AXIS_HEIGHT = 50
+
+# cell-type bar colors: clusters 0, 1, ... then the negative wf_cluster codes
+CLUSTER_COLORS = ['xkcd:saffron', 'xkcd:purple', 'xkcd:cobalt blue', 'xkcd:grass green', 'xkcd:teal',
+                  'xkcd:scarlet', 'xkcd:magenta', 'xkcd:mustard', 'xkcd:sky blue']
+CODE_STYLE = {   # code: (legend label, color), drawn under the clusters
+    -1: ('unclassified', 'xkcd:light gray'),
+    -2: ('positive', 'xkcd:saffron'),
+    -3: ('ambiguous', 'xkcd:dark gray'),
+    -5: ('outlier', 'k'),
+    -6: ('noise (spread)', 'xkcd:light brown'),
+}
 
 # raster tick height, as a fraction of a cell's row (1.0 = rows just touch)
 RASTER_TICK_HEIGHT = 1.0
@@ -325,7 +342,9 @@ def load_events(data_dir, n_frames, repo_root=None, refined=False,
 
     out = OrderedDict()
     for name in EVENT_SPEC:
-        on, off = split[name]
+        # keys the behavior loader does not produce (e.g. 'mua', supplied via
+        # launch(mua_events=)) start empty
+        on, off = split.get(name, (np.zeros(0), np.zeros(0)))
         out[name] = _clean_event(on, off, n_frames)
     return out
 
@@ -611,11 +630,16 @@ M_SHIFT = _qt('ShiftModifier')
 class SpikeVideoGUI(QtWidgets.QMainWindow):
 
     def __init__(self, video_path, rates, scale, rows, cluster_ids, events,
-                 fps, spike_t_window=250, norm_across_cells=True,
+                 fps, cell_type=None, spike_t_window=250, norm_across_cells=True,
                  playback_speed=1.0, video_downsample=1, title=None,
                  spike_times=None, n_frames=None, display_mode='raster',
-                 rates_fn=None):
+                 rates_fn=None, mua_trace=None, mua_thresh=None):
         super(SpikeVideoGUI, self).__init__()
+
+        # z-scored summed activity used for MUA detection (per frame), or None
+        self.mua_trace = (None if mua_trace is None
+                          else np.asarray(mua_trace, dtype=float).ravel())
+        self.mua_thresh = mua_thresh
 
         self.video = VideoReader(video_path, downsample=video_downsample)
         self.rates = rates
@@ -625,6 +649,7 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
         self.display_mode = display_mode  # mode does not pay for normalization
         self.rows = np.asarray(rows, dtype=np.int64)
         self.cluster_ids = np.asarray(cluster_ids)
+        self.cell_type = cell_type                 # per row, or None
         self.events = events                       # {name: (onsets, offsets)}
         self.fps = float(fps)
         self.dt = 1.0 / self.fps
@@ -703,7 +728,8 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
 
         # one shared ethogram row: events never overlap in time, so color
         # alone identifies them and the heatmap gets the rest of the height
-        self.eth_plot = self.bottom.addPlot(row=0, col=0)
+        col = 0 if self.cell_type is None else 1   # col 0 holds the cell-type bar
+        self.eth_plot = self.bottom.addPlot(row=0, col=col)
         self.eth_plot.setMouseEnabled(False, False)
         self.eth_plot.setMenuEnabled(False)
         self.eth_plot.hideAxis('bottom')
@@ -720,14 +746,46 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
             pos=0.0, angle=90, pen=pg.mkPen((220, 20, 20), width=3)))
         self.bottom.ci.layout.setRowFixedHeight(0, 9)
 
-        self.hm_plot = self.bottom.addPlot(row=1, col=0)
+        # MUA detection trace: smoothed, summed activity in SD units, with the
+        # detection threshold, so near-misses can be judged against the raster
+        self.mua_plot = None
+        hm_row = 1
+        if self.mua_trace is not None:
+            hm_row = 2
+            self.mua_plot = self.bottom.addPlot(row=1, col=col)
+            self.mua_plot.setMouseEnabled(False, False)
+            self.mua_plot.setMenuEnabled(False)
+            self.mua_plot.hideButtons()
+            self.mua_plot.hideAxis('bottom')
+            self.mua_plot.setLabel('left', 'SD')
+            ax = self.mua_plot.getAxis('left')
+            ax.setWidth(AXIS_WIDTH)
+            ax.setTicks([[(v, str(v)) for v in (-2, 0, 2, 4)]])
+            top = max(6.0, (self.mua_thresh or 0) + 2.0)
+            self.mua_plot.setYRange(-3.0, top, padding=0)
+            self.mua_plot.addItem(pg.InfiniteLine(
+                pos=0.0, angle=0, pen=pg.mkPen((180, 180, 180), width=1)))
+            if self.mua_thresh is not None:
+                self.mua_plot.addItem(pg.InfiniteLine(
+                    pos=float(self.mua_thresh), angle=0,
+                    pen=pg.mkPen((220, 20, 20), width=2, style=_qt('DashLine'))))
+            self.mua_curve = pg.PlotCurveItem(pen=pg.mkPen('k', width=3))
+            self.mua_plot.addItem(self.mua_curve)
+            self.mua_plot.addItem(pg.InfiniteLine(
+                pos=0.0, angle=90, pen=pg.mkPen((220, 20, 20), width=3)))
+            self.bottom.ci.layout.setRowFixedHeight(1, 80)
+
+        self.hm_plot = self.bottom.addPlot(row=hm_row, col=col)
         self.hm_plot.setMouseEnabled(False, False)
         self.hm_plot.setMenuEnabled(False)
         self.hm_plot.invertY(True)
         self.hm_plot.setLabel('bottom', 'time from current frame (s)')
         self.hm_plot.setLabel('left', 'cell (phy ID)')
         self.hm_plot.getAxis('left').setWidth(AXIS_WIDTH)
+        self.hm_plot.getAxis('bottom').setHeight(BOTTOM_AXIS_HEIGHT)
         self.eth_plot.setXLink(self.hm_plot)
+        if self.mua_plot is not None:
+            self.mua_plot.setXLink(self.hm_plot)
 
         self.hm_img = pg.ImageItem(axisOrder='row-major')
         ramp = np.linspace(255, 0, 256).astype(np.uint8)   # white min, black max
@@ -764,6 +822,32 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
             pos=0.0, angle=90, pen=pg.mkPen((220, 20, 20), width=3))
         self.center_line.setZValue(20)
         self.hm_plot.addItem(self.center_line)
+
+        if self.cell_type is not None:
+            types = self.cell_type[self.rows]
+
+            # a line between each cell-type group
+            for y in np.flatnonzero(types[1:] != types[:-1]) + 1:
+                self.hm_plot.addItem(pg.InfiniteLine(
+                    pos=y, angle=0, pen=pg.mkPen((0, 120, 255), width=1)))
+
+            # color bar left of the cell IDs, rows locked to the heatmap's
+            bar = self.bottom.addPlot(row=hm_row, col=0)
+            bar.setMouseEnabled(False, False)
+            bar.setMenuEnabled(False)
+            bar.hideButtons()
+            bar.hideAxis('left')
+            bar.getAxis('bottom').setTicks([[]])      # blank, but the same
+            bar.getAxis('bottom').setPen(pg.mkPen(None))   # height as the
+            bar.getAxis('bottom').setHeight(BOTTOM_AXIS_HEIGHT)   # heatmap's
+            bar.invertY(True)
+            bar.setYLink(self.hm_plot)
+            bar.setXRange(0, 1, padding=0)
+            colors = [CLUSTER_COLORS[t % len(CLUSTER_COLORS)] if t >= 0
+                      else CODE_STYLE.get(t, ('', 'w'))[1] for t in types]
+            rgb = (255 * np.array([to_rgb(c) for c in colors])).astype(np.uint8)
+            bar.addItem(pg.ImageItem(rgb[:, None, :], axisOrder='row-major'))
+            self.bottom.ci.layout.setColumnFixedWidth(0, 14)
 
         self.bottom.scene().sigMouseClicked.connect(self._on_heatmap_click)
 
@@ -823,7 +907,16 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
             win = pad
         return np.ascontiguousarray(win, dtype=np.float32), levels
 
+    def _update_mua_trace(self, center):
+        if self.mua_plot is None:
+            return
+        lo = max(center - self.window, 0)
+        hi = min(center + self.window + 1, self.mua_trace.size)
+        x = (np.arange(lo, hi) - center) * self.dt
+        self.mua_curve.setData(x, self.mua_trace[lo:hi])
+
     def _update_ethogram(self, center):
+        self._update_mua_trace(center)
         lo, hi = center - self.window, center + self.window
         half = (self.window + 0.5) * self.dt
         for name, item in self.eth_items.items():
@@ -955,8 +1048,10 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
         here = [EVENT_SPEC[n]['label'] for n, (on, off) in self.events.items()
                 if on.size and np.any((on <= self.frame) & (off >= self.frame))]
         if self.selected_row is not None:
-            cell = '   cell %d selected' % int(
-                self.cluster_ids[self.rows[self.selected_row]])
+            row = self.rows[self.selected_row]
+            cell = '   cell %d selected' % int(self.cluster_ids[row])
+            if self.cell_type is not None:
+                cell += ' (type %d)' % int(self.cell_type[row])
         else:
             cell = ''
         self.status.setText(
@@ -1128,6 +1223,7 @@ def launch(vid_dir, data_dir, cam_id,
            smoothing=None,
            cell_ids=None,
            cell_sort=None,
+           cell_type=None,
            # --- optional ---
            repo_root=None,
            ks_dir=None,
@@ -1148,8 +1244,21 @@ def launch(vid_dir, data_dir, cam_id,
            video_downsample=1,
            events=None,
            cluster_ids=None,
-           clip_pct=99.5):
-    """Build the session and open the viewer.  See run_spike_video_gui.py."""
+           clip_pct=99.5,
+           mua_events=None,
+           mua_trace=None,
+           mua_thresh=None):
+    """Build the session and open the viewer.  See run_spike_video_gui.py.
+
+    mua_events : (onsets, offsets) in video frames, or None
+        detected MUA events, drawn in the ethogram row as 'MUA event' and
+        reachable with the 'm' key.  Computed in run_spike_video_gui.py with
+        the same code as the remote-activation analyses.
+    mua_trace : array (n_frames,), or None
+        the z-scored summed activity the detector thresholds; drawn in its own
+        row between the ethogram and the raster, with mua_thresh as a dashed
+        red line.
+    """
     add_repo_to_path(repo_root)
 
     video_path = os.path.join(vid_dir, '%s.avi' % cam_id)
@@ -1181,6 +1290,9 @@ def launch(vid_dir, data_dir, cam_id,
         if unknown:
             warnings.warn('events= keys %s are not drawn -- use the EVENT_SPEC '
                           'names: %s' % (unknown, ', '.join(EVENT_SPEC)))
+    if mua_events is not None:
+        events = dict(events)
+        events['mua'] = tuple(np.asarray(a) for a in mua_events)
     events = OrderedDict(
         (name, _clean_event(events.get(name, (np.zeros(0), np.zeros(0)))[0],
                             events.get(name, (np.zeros(0), np.zeros(0)))[1],
@@ -1209,6 +1321,17 @@ def launch(vid_dir, data_dir, cam_id,
                               for c in wanted], dtype=np.int64)
         else:
             order = order[np.isin(cluster_ids[order], wanted)]
+
+    if cell_type is not None:
+        # group by cell type (unclassified, i.e. negative codes, last), keeping
+        # the order above within each type
+        cell_type = np.asarray(cell_type).ravel()
+        if cell_type.size != n_cells:
+            raise ValueError('cell_type has %d entries but aligned_spikes.npy '
+                             'has %d rows' % (cell_type.size, n_cells))
+        types = cell_type[order]
+        key = np.where(types < 0, types.max() + 1 - types, types)
+        order = order[np.argsort(key, kind='stable')]
     rows = order
     print('  showing %d cells' % len(rows))
 
@@ -1239,12 +1362,13 @@ def launch(vid_dir, data_dir, cam_id,
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
     gui = SpikeVideoGUI(video_path, rates, scale, rows, cluster_ids, events,
-                        fps=fps, spike_t_window=spike_t_window,
+                        cell_type=cell_type, fps=fps, spike_t_window=spike_t_window,
                         norm_across_cells=norm_across_cells,
                         playback_speed=playback_speed,
                         video_downsample=video_downsample,
                         spike_times=spike_times, n_frames=n_frames,
                         display_mode=display_mode, rates_fn=make_rates,
+                        mua_trace=mua_trace, mua_thresh=mua_thresh,
                         title='%s  |  %s' % (os.path.basename(
                             os.path.dirname(os.path.join(data_dir, ''))), cam_id))
     gui.show()

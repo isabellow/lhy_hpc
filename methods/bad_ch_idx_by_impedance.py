@@ -13,7 +13,7 @@ import pandas as pd
 import spikeinterface.extractors as se
 
 # settings
-intan_folder = "C:/Users/Isabel/Documents/data_temp/ROS107_260921/ROS107_260921_120030/"
+intan_folder = "C:/Users/Isabel/Documents/data_temp/CHC13_261201/CHC13_261201_140917/"
 map_path = "Z:/Isabel/ephys/channel_maps/H15_128Chan_IntanMap.xlsx"
 thresh_Mohm = 3.0
 save_binary = False
@@ -71,6 +71,10 @@ tbl = pd.DataFrame({
                 + m["Shank Column"].astype(str).str.strip()).to_numpy(),
     "probe_position": m["Shank position"].to_numpy(),      # 1-128 by physical position
 })
+
+# all_ch = tbl.sort_values("probe_position")
+# print(all_ch.to_string(index=False, columns=["probe_position", "ch_name",
+#                                              "impedance_Mohm", "ks_index"]))
 
 # threshold by impedance
 bad = tbl[tbl.impedance_Mohm > thresh_Mohm].sort_values("probe_position")
