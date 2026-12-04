@@ -53,10 +53,9 @@ import numpy as np
 import matplotlib.pyplot as plt
 from scipy.ndimage import gaussian_filter1d
 
-REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
-for sub in ['utils', 'neural']:
-    sys.path.append(os.path.join(REPO_ROOT, '..', sub))
-    sys.path.append(os.path.join(REPO_ROOT, sub))
+# this script lives in neural/; helpers in utils/ and behavior/
+sys.path.append("..//utils/")
+sys.path.append("..//behavior/")
 
 import format_waveform_data
 import helpers
@@ -80,7 +79,7 @@ MAX_CHECK_DUR = 1.5    # s; as in pop_vector_expectation
 
 # event-locked population vectors: seconds relative to onset, half-open
 EVENT_WINDOW = (0.1, 0.4)         # relative to check onset
-VISIT_WINDOW = (-0.5, 0.1)        # relative to perch arrival, passed to get_visits_refined;
+VISIT_WINDOW = (-0.5, 0.12)        # relative to perch arrival, passed to get_visits_refined;
                                   # defines both the visit vector (mean over the truncated
                                   # window) and the frames a visit removes from free time.
 MUA_WINDOW = (-0.04, 0.04)        # centered on the MUA peak; shrink if
@@ -94,10 +93,20 @@ MUA_VECTOR = 'window'             # 'window' (fixed MUA_WINDOW) | 'event' (start
 MUA_METHOD = 'mean_z'             # 'sum' (summed counts, original) | 'mean_z' (per-cell
                                   # z-score, then mean across cells) | 'coactive' (cells active)
 MUA_SMOOTH_S = 0.02               # gaussian SD; 1 frame at 50 Hz, so nearly no-op
-MUA_THRESH_SD = 2.0               # event must exceed this
+MUA_THRESH_SD = 1.5               # event must exceed this
 MUA_EDGE_SD = 0.0                 # event edges: trace returns to this (0 = the mean)
 MUA_MIN_DUR_S = 0.0               # the paper sets no minimum; raise to drop 1-frame events
-MUA_MIN_GAP_S = 0.0               # merge events closer than this (0 = never)
+MUA_MIN_GAP_S = 0.04               # merge events closer than this (0 = never)
+FREE_SPACING_S = MUA_WINDOW[1] - MUA_WINDOW[0]   # min spacing between free (control) windows: no overlap
+FREE_MAX_SD = None                # free (control) windows are drawn only where the detection
+                                  # trace stays below this many SD across the window; None = no
+                                  # limit. E.g. threshold 2 with FREE_MAX_SD = 1 leaves the
+                                  # ambiguous 1-2 SD stretches out of both MUA and control sets.
+MUA_FREE_RULE = 'peak'           # 'event': the whole excursion above MUA_EDGE_SD must be free
+                                  #          (original rule)
+                                  # 'peak' : only peak +/- MUA_FREE_HALF_FRAMES must be free and
+                                  #          event edges are clipped to the free run
+MUA_FREE_HALF_FRAMES = 2          # for MUA_FREE_RULE = 'peak' (2 = the 80 ms MUA window)
 INTERACTION_PAD_S = 0.1           # exclude this much on either side of anything in BUSY_WITH
 BUSY_WITH = ('site', 'feeder', 'eating', 'visit')
                                   # 'site'   : every site interaction (newSite/endSite)
@@ -129,8 +138,8 @@ SD_BIN_FRAMES = None              # frames summed before measuring each cell's S
 # cell selection: putative somatic LHy cells (cell_filters.select_cells, shared with
 # pca_dimensionality and cluster_event_vectors), then the firing-rate filter
 LHY_ONLY = True                   # keep only cells in or near LHy ('in_lhy')
-KEEP_CLUSTERS = [-1, 2, 3, 4, 5]  # waveform clusters to keep; None keeps all
-MIN_WIDTH_MS = None
+KEEP_CLUSTERS = [-1, 1, 3, 4, 5, 6]  # waveform clusters to keep; None keeps all
+MIN_WIDTH_MS = 0.1
 MIN_ABS_ASYMMETRY = None
 CELL_FILTERS = dict(use_stim_filter=False, fr_thresh=1.0, cell_type='all')  # as pop_vector_expectation
 
@@ -139,7 +148,9 @@ RNG = np.random.default_rng(0)
 EVENT_TYPES = ['cached check', 'empty check', 'visit']
 COLORS = {'cached check': 'xkcd:deep green',    # same as pop_vector_expectation
           'empty check': 'xkcd:apple green',
-          'visit': 'xkcd:dark gray'}
+          'visit': 'xkcd:dark gray',
+          'MUA event': 'xkcd:scarlet',           # as in the spike video GUI (purple = retrievals)
+          'free window': 'xkcd:gray'}
 
 
 # ---------------------------------------------------------------------------
@@ -287,7 +298,8 @@ def mua_trace(spike_fr, free_mask, dt, method='sum', smooth_s=0.0):
 def detect_mua_events(spike_fr, free_mask, dt,
                       smooth_s=MUA_SMOOTH_S, thresh_sd=MUA_THRESH_SD,
                       edge_sd=MUA_EDGE_SD, min_dur_s=MUA_MIN_DUR_S,
-                      min_gap_s=MUA_MIN_GAP_S, method=MUA_METHOD):
+                      min_gap_s=MUA_MIN_GAP_S, method=MUA_METHOD,
+                      free_rule=MUA_FREE_RULE, free_half_frames=MUA_FREE_HALF_FRAMES):
     '''
     MUA events from frame-binned spikes, after Gillespie et al. 2021: the
     summed trace is z-scored against the free frames (their immobility
@@ -301,6 +313,11 @@ def detect_mua_events(spike_fr, free_mask, dt,
     peaks        : int array, frame of the maximum inside each event
     z            : the z-scored MUA trace
 
+    Free-time rule (free_rule):
+      'event' the whole excursion above edge_sd must lie in free frames
+      'peak'  only the peak +/- free_half_frames must be free; the event's
+              start and end are clipped to the free run around the peak
+
     Note: at 50 Hz a 40 ms event is two frames. If events look truncated,
     rebin format_waveform_data.get_spike_times at ~5 ms, detect there, and map
     the peaks back to frames.
@@ -312,14 +329,27 @@ def detect_mua_events(spike_fr, free_mask, dt,
     d = np.diff(np.concatenate(([0], above.astype(int), [0])))
     starts, ends = np.where(d == 1)[0], np.where(d == -1)[0]
 
-    # keep excursions that reach threshold, lie entirely in free frames, and
+    # keep excursions that reach threshold, satisfy the free-time rule, and
     # are long enough
+    n_frames = z.shape[0]
     keep = []
     for s, e in zip(starts, ends):
         if z[s:e].max() < thresh_sd:
             continue
-        if not free_mask[s:e].all():
-            continue
+        if free_rule == 'event':
+            if not free_mask[s:e].all():
+                continue
+        elif free_rule == 'peak':
+            p = s + int(np.argmax(z[s:e]))
+            lo, hi = max(p - free_half_frames, 0), min(p + free_half_frames + 1, n_frames)
+            if not free_mask[lo:hi].all():
+                continue
+            while s < p and not free_mask[s]:      # clip to the free run around the peak
+                s += 1
+            while e > p + 1 and not free_mask[e - 1]:
+                e -= 1
+        else:
+            raise ValueError(f'unknown free_rule {free_rule!r}')
         if (e - s) * dt < min_dur_s:
             continue
         keep.append((s, e))
@@ -339,23 +369,43 @@ def detect_mua_events(spike_fr, free_mask, dt,
     return starts, ends, peaks, z
 
 
-def sample_free_centers(free_mask, mua_start, mua_end, window, n, rng=RNG):
+def sample_free_centers(free_mask, mua_start, mua_end, window, n, rng=RNG,
+                        z=None, max_sd=FREE_MAX_SD, min_spacing=0):
     '''
     Centers of n random windows that lie entirely in free frames and do not
-    touch any MUA event (events padded by the window half-width). Returns
-    fewer than n if there are not enough candidates.
+    touch any MUA event (events padded by the window half-width). With z (the
+    detection trace) and max_sd, every frame in the window must also have
+    z < max_sd, so near-threshold stretches are excluded from the controls.
+    With min_spacing (frames), chosen centers are at least that far apart, so
+    control windows do not overlap one another. Returns fewer than n if there
+    are not enough candidates.
     '''
     n_frames = free_mask.shape[0]
     half = max(-window[0], window[1])
     ok = free_mask & ~intervals_to_mask(mua_start, mua_end, n_frames, pad_frames=half)
+    if z is not None and max_sd is not None:
+        ok &= np.asarray(z) < max_sd
     # a center is valid if every frame in [c + w0, c + w1) is ok
     cs = np.concatenate(([0], np.cumsum(ok)))
     c = np.arange(-window[0], n_frames - window[1])
     full = (cs[c + window[1]] - cs[c + window[0]]) == (window[1] - window[0])
     cand = c[full]
-    if cand.size <= n:
-        return cand
-    return np.sort(rng.choice(cand, n, replace=False))
+    if min_spacing <= 0:
+        if cand.size <= n:
+            return cand
+        return np.sort(rng.choice(cand, n, replace=False))
+    # greedy: walk candidates in random order, accept those not within
+    # min_spacing of an accepted center
+    blocked = np.zeros(n_frames, dtype=bool)
+    chosen = []
+    for f in rng.permutation(cand):
+        if blocked[f]:
+            continue
+        chosen.append(f)
+        blocked[max(f - min_spacing + 1, 0): f + min_spacing] = True
+        if len(chosen) == n:
+            break
+    return np.sort(np.asarray(chosen, dtype=int))
 
 
 def mean_template(vecs, idx=None):
@@ -375,6 +425,33 @@ def pop_vectors(norm_fr, align_frames, window):
     vecs = np.stack([norm_fr[:, f + window[0]: f + window[1]].mean(axis=1)
                      for f in a[ok]]) if ok.any() else np.zeros((0, norm_fr.shape[0]))
     return vecs, ok
+
+
+def session_mean_ci(per_session_a, per_session_b=None, n_boot=1000, rng=RNG):
+    '''
+    Equal weight per session: the mean over sessions of each session's mean of
+    a (or of mean(a) - mean(b) when b is given), with a 95% CI from resampling
+    sessions. Sessions with no finite values are dropped. Returns
+    (mean, lo, hi, n_sessions).
+    '''
+    vals = []
+    for k, a in enumerate(per_session_a):
+        a = np.asarray(a, dtype=float); a = a[np.isfinite(a)]
+        if a.size == 0:
+            continue
+        v = a.mean()
+        if per_session_b is not None:
+            b = np.asarray(per_session_b[k], dtype=float); b = b[np.isfinite(b)]
+            if b.size == 0:
+                continue
+            v -= b.mean()
+        vals.append(v)
+    vals = np.asarray(vals)
+    if vals.size == 0:
+        return np.nan, np.nan, np.nan, 0
+    boots = vals[rng.integers(vals.size, size=(n_boot, vals.size))].mean(axis=1)
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return vals.mean(), lo, hi, vals.size
 
 
 def pearson_rows(vecs, template):
@@ -446,7 +523,9 @@ def analyze_session(data_dict, bird, session_id):
     ev_frames['visit'] = vis_on
 
     # count-matched free windows (null for the within-condition histograms)
-    free_centers = sample_free_centers(free_mask, mua_start, mua_end, mua_win, mua_peak.size)
+    free_centers = sample_free_centers(free_mask, mua_start, mua_end, mua_win, mua_peak.size,
+                                       z=z, max_sd=FREE_MAX_SD,
+                                       min_spacing=int(round(FREE_SPACING_S / DT)))
     free_vecs, _ = pop_vectors(norm_fr, free_centers, mua_win)
 
     # block index for every vector
@@ -518,6 +597,67 @@ def analyze_session(data_dict, bird, session_id):
 # ---------------------------------------------------------------------------
 # legends outside the axes, top-aligned to the right of each panel (as in pop_vector_expectation)
 LEGEND_KW = dict(frameon=False, fontsize=8, loc='upper left', bbox_to_anchor=(1.02, 1), borderaxespad=0)
+# legend under the axes, so it never sits on data
+LEGEND_BELOW = dict(frameon=False, fontsize=8, loc='upper left', bbox_to_anchor=(0, -0.22), borderaxespad=0)
+SESSION_LINE = dict(color='xkcd:gray', lw=0.6, alpha=0.6)        # per-session curves in gap panels
+
+
+def session_tag(res):
+    ''' short session label for per-bird figures: last 4 digits of the session ID '''
+    return str(res['session_id'])[-4:]
+
+
+def label_line(ax, x, y, text, color='xkcd:gray'):
+    ''' small text just right of the last finite point of a per-session curve '''
+    ok = np.isfinite(y)
+    if not ok.any():
+        return
+    i = np.flatnonzero(ok)[-1]
+    ax.annotate(text, (x[i], y[i]), xytext=(3, 0), textcoords='offset points',
+                fontsize=6, color=color, va='center', clip_on=False)
+
+
+def darker(color, factor=0.45):
+    ''' the same hue, much darker, so a mean line stands out on its histogram '''
+    import matplotlib.colors as mcolors
+    rgb = np.asarray(mcolors.to_rgb(color))
+    return tuple(rgb * factor)
+
+
+def mean_ci_vline(ax, mean, lo, hi, color='k', label=None):
+    '''
+    Dashed vertical line at a mean with its CI shaded. The band keeps the
+    histogram's color; the line is a much darker version of it so it reads
+    against the histogram.
+    '''
+    ax.axvspan(lo, hi, color=color, alpha=0.15, lw=0)          # band: the histogram's own color
+    ax.axvline(mean, color=darker(color), ls='--', lw=2, label=label)   # line: much darker
+
+
+def gap_panel(ax, x, gaps, results, label, xlabel, ylabel, n_boot=1000, rng=RNG, log_x=False):
+    '''
+    Within-session gap curves (gray, one per session, labeled with the
+    session tag on per-bird figures), their equal-weight mean (black) with
+    95% CI error bars from resampling sessions. gaps: (n_sessions, n_bins).
+    '''
+    gaps = np.asarray(gaps, dtype=float)
+    per_bird = label != 'all birds'
+    for g, res in zip(gaps, results):
+        ax.plot(x, g, '-', **SESSION_LINE)
+        if per_bird:
+            label_line(ax, x, g, session_tag(res))
+    mean = np.nanmean(gaps, axis=0)
+    pick = rng.integers(len(results), size=(n_boot, len(results)))
+    boots = np.nanmean(gaps[pick], axis=1)
+    lo, hi = np.nanpercentile(boots, [2.5, 97.5], axis=0)
+    ax.errorbar(x, mean, [mean - lo, hi - mean], fmt='o-', ms=4, lw=1.3, color='k',
+                label=f'mean of {len(results)} sessions, 95% CI')
+    ax.axhline(0, color='k', lw=0.5)
+    if log_x:
+        ax.set_xscale('log')
+    ax.set_xlabel(xlabel); ax.set_ylabel(ylabel)
+    ax.legend(**LEGEND_BELOW)
+    ax.spines[['top', 'right']].set_visible(False)
 
 
 def _title(results, label='all birds'):
@@ -529,8 +669,12 @@ def _title(results, label='all birds'):
 
 
 def plot_histograms(results, save_path, label='all birds', bins=np.linspace(-1, 1, 81)):
-    '''MUA-event correlation to each template, with count-matched free windows as null.'''
-    f, ax = plt.subplots(len(EVENT_TYPES), 1, figsize=(4, 7), sharex=True)
+    '''
+    MUA-event correlation to each template, with count-matched free windows
+    as the reference. Dashed lines: medians. Stats are printed, not drawn.
+    '''
+    f, ax = plt.subplots(len(EVENT_TYPES), 1, figsize=(4, 7.5), sharex=True)
+    print(f'[{label}] MUA - free correlation with template, mean of sessions [95% CI]:')
     for i, et in enumerate(EVENT_TYPES):
         r = np.concatenate([res['corr'][et] for res in results])
         r0 = np.concatenate([res['corr_free'][et] for res in results])
@@ -547,8 +691,11 @@ def plot_histograms(results, save_path, label='all birds', bins=np.linspace(-1, 
         ax[i].set_title(et, fontsize=10, loc='left')
         ax[i].legend(**LEGEND_KW)
         ax[i].spines[['top', 'right']].set_visible(False)
+        g, lo, hi, ns = session_mean_ci([res['corr'][et] for res in results],
+                                        [res['corr_free'][et] for res in results])
+        print(f'    {et:13s}: {g:.3f} [{lo:.3f}, {hi:.3f}] ({ns} sessions)')
     ax[-1].set_xlabel('correlation with template')
-    f.suptitle(_title(results, label), fontsize=10, y=1.02)
+    f.suptitle(_title(results, label), fontsize=10, y=1.0)
     f.savefig(save_path, dpi=300, bbox_inches='tight')
     print(f'saved {os.path.abspath(save_path)}')
     plt.show()
@@ -556,44 +703,43 @@ def plot_histograms(results, save_path, label='all birds', bins=np.linspace(-1, 
 
 def plot_contrasts(results, save_path, label='all birds', bin_width=0.02):
     '''
-    Per-MUA-event contrasts, with the label-shuffle null. The band is the 95%
-    interval of the pooled-mean contrast across shuffles; p is the fraction of
-    shuffles whose pooled mean is at least as large as the real one.
+    Per-MUA-event contrasts. Gray band: 95% interval of the pooled-mean
+    contrast under the label shuffle. Black dashed line and band: the
+    equal-weight mean over sessions and its 95% CI. Stats are printed.
     '''
-    # bins cover every value so none are silently dropped by plt.hist (a
-    # difference of two correlations can reach +/- 2)
     all_d = np.concatenate([res['contrast'][c] for res in results for c in CONTRASTS])
     all_d = all_d[np.isfinite(all_d)]
-    lo = min(-0.5, np.floor(all_d.min() / bin_width) * bin_width) if all_d.size else -0.5
-    hi = max(0.5, np.ceil(all_d.max() / bin_width) * bin_width) if all_d.size else 0.5
-    bins = np.arange(lo, hi + bin_width / 2, bin_width)
+    lo_ = min(-0.5, np.floor(all_d.min() / bin_width) * bin_width) if all_d.size else -0.5
+    hi_ = max(0.5, np.ceil(all_d.max() / bin_width) * bin_width) if all_d.size else 0.5
+    bins = np.arange(lo_, hi_ + bin_width / 2, bin_width)
 
-    f, ax = plt.subplots(len(CONTRASTS), 1, figsize=(4, 5), sharex=True)
+    f, ax = plt.subplots(len(CONTRASTS), 1, figsize=(4, 5.5), sharex=True)
     ax = np.atleast_1d(ax)
+    print(f'[{label}] contrasts:')
     for i, (name, (ka, kb)) in enumerate(CONTRASTS.items()):
         d = np.concatenate([res['contrast'][name] for res in results])
         null = np.concatenate([res['contrast_null'][name] for res in results], axis=1)
         ok = np.isfinite(d)
         d, null = d[ok], null[:, ok]
+        ax[i].set_title(f'r({ka}) - r({kb})', fontsize=10, loc='left')
         if d.size == 0:
-            ax[i].set_title(f'{name}: no blocks with enough events', fontsize=10, loc='left')
             continue
-        real_mean = d.mean()
         null_mean = null.mean(axis=1)
-        lo, hi = np.percentile(null_mean, [2.5, 97.5])
-        p = (np.sum(null_mean >= real_mean) + 1) / (null_mean.size + 1)
+        slo, shi = np.percentile(null_mean, [2.5, 97.5])
+        p = (np.sum(null_mean >= d.mean()) + 1) / (null_mean.size + 1)
+        g, glo, ghi, ns = session_mean_ci([res['contrast'][name] for res in results])
         color = COLORS.get(ka, 'xkcd:dark gray')
         ax[i].hist(d, bins=bins, color=color, alpha=0.9, label=f'MUA events (n={d.size})')
-        ax[i].axvspan(lo, hi, color='xkcd:light gray', alpha=0.6, lw=0,
-                      label='label shuffle (95% of mean)')
-        ax[i].axvline(real_mean, color='k', lw=1.5, ls='--', label=f'mean = {real_mean:.3f}, p = {p:.3f}')
+        ax[i].axvspan(slo, shi, color='xkcd:light gray', alpha=0.7, lw=0, label='label shuffle (95%)')
+        mean_ci_vline(ax[i], g, glo, ghi, color='k', label=f'mean of {ns} sessions, 95% CI')
         ax[i].axvline(0, color='k', lw=0.5)
         ax[i].set_ylabel('count')
-        ax[i].set_title(f'r({ka}) - r({kb})', fontsize=10, loc='left')
         ax[i].legend(**LEGEND_KW)
         ax[i].spines[['top', 'right']].set_visible(False)
+        print(f'    {name:24s}: pooled mean {d.mean():.3f} (shuffle p = {p:.3g}); '
+              f'session mean {g:.3f} [{glo:.3f}, {ghi:.3f}] ({ns} sessions)')
     ax[-1].set_xlabel('correlation difference (count-matched templates)')
-    f.suptitle(_title(results, label), fontsize=10, y=1.02)
+    f.suptitle(_title(results, label), fontsize=10, y=1.0)
     f.savefig(save_path, dpi=300, bbox_inches='tight')
     print(f'saved {os.path.abspath(save_path)}')
     plt.show()

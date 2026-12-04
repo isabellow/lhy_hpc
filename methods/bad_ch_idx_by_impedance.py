@@ -13,9 +13,9 @@ import pandas as pd
 import spikeinterface.extractors as se
 
 # settings
-intan_folder = "C:/Users/Isabel/Documents/data_temp/CHC13_261201/CHC13_261201_140917/"
+intan_folder = "C:/Users/Isabel/Documents/data_temp/CHC13_261203/CHC13_261203_134307/"
 map_path = "Z:/Isabel/ephys/channel_maps/H15_128Chan_IntanMap.xlsx"
-thresh_Mohm = 3.0
+thresh_Mohm = 1.0
 save_binary = False
 
 

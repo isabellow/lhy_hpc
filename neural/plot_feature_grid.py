@@ -44,8 +44,17 @@ FEATURES = [
 SHOW_UNCLASSIFIED = True         # draw cells with code -1 in light gray
 PANEL_IN = 1.45                  # inches per panel
 
-CLUSTER_COLORS = ['xkcd:saffron', 'xkcd:purple', 'xkcd:cobalt blue', 'xkcd:grass green', 'xkcd:teal',
-                  'xkcd:scarlet', 'xkcd:magenta', 'xkcd:mustard', 'xkcd:sky blue']
+# CLUSTER_COLORS = ['xkcd:saffron', 'xkcd:purple', 'xkcd:cobalt blue', 'xkcd:grass green', 'xkcd:teal',
+#                   'xkcd:scarlet', 'xkcd:magenta', 'xkcd:mustard', 'xkcd:sky blue']
+CLUSTER_COLORS = np.asarray(
+                        [[246, 185, 61], # yellow - non-somatic, positive polarity
+                         [230, 83, 24], # orange - symmetric/slightly positive
+                         [200, 185, 209], # light purple - non-somatic, narrow triphasic
+                         [55, 116, 186], # blue - narrower classic (large post-peak)
+                         [5, 138, 83], # green - symmetric/slightly negative (large pre-peak)
+                         [165, 107, 153], # purple - diffuse/between clusters
+                         [217, 7, 13] # red - wide classic
+                        ])/255
 CODE_STYLE = {   # code: (legend label, color), drawn under the clusters
     -1: ('unclassified', 'xkcd:light gray'),
     -2: ('positive', 'xkcd:saffron'),

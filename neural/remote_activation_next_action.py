@@ -42,6 +42,11 @@ import matplotlib.pyplot as plt
 from scipy.io import loadmat
 from scipy import stats
 
+# this script lives in neural/; helpers in utils/ and behavior/
+import sys
+sys.path.append("..//utils/")
+sys.path.append("..//behavior/")
+
 import remote_activation_mua as ram
 from event_psth import window_frames
 import cell_filters
@@ -60,16 +65,20 @@ FPS = 50
 DT = 1 / FPS
 MAX_CHECK_DUR = 1.5
 EVENT_WINDOW = (0.1, 0.4)         # s relative to check onset
-VISIT_WINDOW = (-0.5, 0.1)
+VISIT_WINDOW = (-0.5, 0.12)
 MUA_WINDOW = (-0.04, 0.04)
 MUA_VECTOR = 'window'
 
 MUA_METHOD = 'mean_z'             # 'sum' | 'mean_z' | 'coactive', see remote_activation_mua.mua_trace
 MUA_SMOOTH_S = 0.02
-MUA_THRESH_SD = 2.0
+MUA_THRESH_SD = 1.5
 MUA_EDGE_SD = 0.0
 MUA_MIN_DUR_S = 0.0
-MUA_MIN_GAP_S = 0.0
+MUA_MIN_GAP_S = 0.04
+MUA_FREE_RULE = 'peak'
+MUA_FREE_HALF_FRAMES = 2          # for MUA_FREE_RULE = 'peak'
+FREE_SPACING_S = MUA_WINDOW[1] - MUA_WINDOW[0]   # min spacing between free (control) windows: no overlap
+FREE_MAX_SD = None                # control windows only where the detection trace < this SD; None = no limit           # 'event' (whole excursion free) | 'peak', see remote_activation_mua
 INTERACTION_PAD_S = 0.1
 BUSY_WITH = ('site', 'feeder', 'eating', 'visit')
 
@@ -78,8 +87,8 @@ STD_REG = 0.6
 SD_BIN_FRAMES = None
 
 LHY_ONLY = True
-KEEP_CLUSTERS = [-1, 2, 3, 4, 5]
-MIN_WIDTH_MS = None
+KEEP_CLUSTERS = [-1, 1, 3, 4, 5, 6]
+MIN_WIDTH_MS = 0
 MIN_ABS_ASYMMETRY = None
 CELL_FILTERS = dict(use_stim_filter=False, fr_thresh=1.0, cell_type='all')
 MIN_CELLS = 10
@@ -93,15 +102,16 @@ LEAVE_ONE_OUT = False             # drop the upcoming check from the templates i
 T_BEFORE_S = 60                   # MUA events this far before a check count as "before it";
                                   # the window is cut at the previous site interaction
 MIN_CHECKS_PER_SITE = 3           # for site templates
+N_BOOT = 1000                     # bootstrap resamples over sessions for the error bars / CIs
 CONVERT_NORM_TO_CM = 13 * 2.54    # arena coords -> cm, as in pop_vector_correlations_raw
 PERCH_DIST_BINS = np.asarray([0, 0.01, 0.25, 0.45, 0.62, 0.76, 0.92, 1.12, 1.29, np.inf])
 PERCH_DIST_CENTERS = (PERCH_DIST_BINS[:-1] + PERCH_DIST_BINS[1:]) / 2
 PERCH_DIST_CENTERS[-1] = 1.5
 
 RNG = np.random.default_rng(0)
-COLORS = {'cached check': ram.COLORS['cached check'], 'empty check': ram.COLORS['empty check'],
-          'MUA event': 'xkcd:purple', 'free window': 'xkcd:gray'}
-LEGEND_KW = dict(frameon=False, fontsize=8, loc='upper left', bbox_to_anchor=(1.02, 1), borderaxespad=0)
+COLORS = ram.COLORS
+LEGEND_KW = ram.LEGEND_KW
+LEGEND_BELOW = ram.LEGEND_BELOW
 
 
 # ---------------------------------------------------------------------------
@@ -228,10 +238,11 @@ def analyze_session(data_dict, bird, session_id, perch_loc):
                                      visit_window=VISIT_WINDOW, busy_with=BUSY_WITH)
     pad = int(round(INTERACTION_PAD_S / DT))
     free_mask = ~ram.intervals_to_mask(*events['busy'], n_frames, pad_frames=pad)
-    mua_start, mua_end, mua_peak, _ = ram.detect_mua_events(
+    mua_start, mua_end, mua_peak, mua_z = ram.detect_mua_events(
         spike_fr, free_mask, DT, smooth_s=MUA_SMOOTH_S, thresh_sd=MUA_THRESH_SD,
         edge_sd=MUA_EDGE_SD, min_dur_s=MUA_MIN_DUR_S, min_gap_s=MUA_MIN_GAP_S,
-        method=MUA_METHOD)
+        method=MUA_METHOD, free_rule=MUA_FREE_RULE,
+        free_half_frames=MUA_FREE_HALF_FRAMES)
     if mua_peak.size == 0:
         print(f'  {bird}_{session_id}: no MUA events')
         return None
@@ -257,7 +268,9 @@ def analyze_session(data_dict, bird, session_id, perch_loc):
         mua_peak = mua_peak[ok]
     else:
         mua_vecs = np.stack([norm_fr[:, s:e].mean(axis=1) for s, e in zip(mua_start, mua_end)])
-    free_c = ram.sample_free_centers(free_mask, mua_start, mua_end, mua_win, mua_peak.size, rng=RNG)
+    free_c = ram.sample_free_centers(free_mask, mua_start, mua_end, mua_win, mua_peak.size, rng=RNG,
+                                      z=mua_z, max_sd=FREE_MAX_SD,
+                                      min_spacing=int(round(FREE_SPACING_S / DT)))
     free_vecs, ok = ram.pop_vectors(norm_fr, free_c, mua_win)
     free_c = free_c[ok]
 
@@ -319,6 +332,40 @@ def _pool(results, kind, key):
     return np.concatenate([np.asarray(r[kind][key]).ravel() for r in results])
 
 
+def _boot_binned(per_session_sums, per_session_counts, n_boot=N_BOOT, rng=RNG):
+    '''
+    Bootstrap over sessions of a binned mean. per_session_sums / counts are
+    (n_sessions, n_bins). Returns mean, lower and upper 95% CI per bin.
+    '''
+    S, C = np.asarray(per_session_sums), np.asarray(per_session_counts)
+    n_sess = S.shape[0]
+    with np.errstate(invalid='ignore', divide='ignore'):
+        mean = S.sum(axis=0) / C.sum(axis=0)
+        boots = np.empty((n_boot, S.shape[1]))
+        for b in range(n_boot):
+            pick = rng.integers(n_sess, size=n_sess)
+            boots[b] = S[pick].sum(axis=0) / C[pick].sum(axis=0)
+    lo, hi = np.nanpercentile(boots, [2.5, 97.5], axis=0)
+    return mean, lo, hi
+
+
+def _boot_mean(per_session_values, n_boot=N_BOOT, rng=RNG):
+    '''
+    Bootstrap over sessions of a pooled mean: per_session_values is a list of
+    1-D arrays. Returns mean and 95% CI.
+    '''
+    vals = [np.asarray(v)[np.isfinite(v)] for v in per_session_values]
+    vals = [v for v in vals if v.size]
+    if not vals:
+        return np.nan, np.nan, np.nan
+    sums = np.array([v.sum() for v in vals]); counts = np.array([v.size for v in vals])
+    mean = sums.sum() / counts.sum()
+    pick = rng.integers(len(vals), size=(n_boot, len(vals)))
+    boots = sums[pick].sum(axis=1) / counts[pick].sum(axis=1)
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return mean, lo, hi
+
+
 def _mwu(a, b):
     ''' two-sided Mann-Whitney U p-value between two samples (nan if either is empty) '''
     a, b = a[np.isfinite(a)], b[np.isfinite(b)]
@@ -336,88 +383,110 @@ def _title(results, label):
 def plot_type_contrast(results, save_path, label='all birds', bin_width=0.02):
     '''
     r(next type) - r(other type). Top: MUA events, stacked by the type of the
-    upcoming check. Bottom: free windows before the same checks. Legend gives
-    the Mann-Whitney p for MUA events vs free windows.
+    upcoming check. Bottom: free windows before the same checks. Black dashed
+    line and band: equal-weight mean over sessions and its 95% CI. Stats printed.
     '''
-    f, ax = plt.subplots(2, 1, figsize=(4.5, 5), sharex=True)
+    f, ax = plt.subplots(2, 1, figsize=(4.5, 5.5), sharex=True)
     d_all = {k: _pool(results, k, 'd_type') for k in ['MUA event', 'free window']}
     nt_all = {k: _pool(results, k, 'next_type') for k in d_all}
     both = np.concatenate(list(d_all.values()))
     both = both[np.isfinite(both)]
-    lo = min(-0.5, np.floor(both.min() / bin_width) * bin_width) if both.size else -0.5
-    hi = max(0.5, np.ceil(both.max() / bin_width) * bin_width) if both.size else 0.5
-    bins = np.arange(lo, hi + bin_width / 2, bin_width)
-    p = _mwu(d_all['MUA event'], d_all['free window'])
+    lo_ = min(-0.5, np.floor(both.min() / bin_width) * bin_width) if both.size else -0.5
+    hi_ = max(0.5, np.ceil(both.max() / bin_width) * bin_width) if both.size else 0.5
+    bins = np.arange(lo_, hi_ + bin_width / 2, bin_width)
     for a, kind in zip(ax, ['MUA event', 'free window']):
         d, nt = d_all[kind], nt_all[kind]
         ok = np.isfinite(d)
         d, nt = d[ok], nt[ok]
+        a.set_title(kind, fontsize=10, loc='left')
         if d.size == 0:
-            a.set_title(f'{kind}: no events', fontsize=10, loc='left')
             continue
         a.hist([d[nt == 'cached check'], d[nt == 'empty check']], bins=bins, stacked=True,
                color=[COLORS['cached check'], COLORS['empty check']],
                alpha=1 if kind == 'MUA event' else 0.45,
                label=[f'next = cached check (n={np.sum(nt == "cached check")})',
                       f'next = empty check (n={np.sum(nt == "empty check")})'])
-        a.axvline(d.mean(), color='k', ls='--', lw=1.5, label=f'mean = {d.mean():.3f}')
+        g, glo, ghi, ns = ram.session_mean_ci([res[kind]['d_type'] for res in results])
+        ram.mean_ci_vline(a, g, glo, ghi, color='k', label=f'mean of {ns} sessions, 95% CI')
         a.axvline(0, color='k', lw=0.5)
-        a.set_ylabel('count'); a.set_title(kind, fontsize=10, loc='left')
+        a.set_ylabel('count')
         a.legend(**LEGEND_KW); a.spines[['top', 'right']].set_visible(False)
     ax[-1].set_xlabel('r(next check type) - r(other type)')
-    f.suptitle(_title(results, label) + f'\nMUA vs free windows: Mann-Whitney p = {p:.3g}',
-               fontsize=10, y=1.04)
+    f.suptitle(_title(results, label), fontsize=10, y=1.0)
     f.savefig(save_path, dpi=300, bbox_inches='tight'); print(f'saved {os.path.abspath(save_path)}')
+    p = _mwu(d_all['MUA event'], d_all['free window'])
+    g, glo, ghi, ns = ram.session_mean_ci([res['MUA event']['d_type'] for res in results],
+                                          [res['free window']['d_type'] for res in results])
+    print(f'[{label}] type contrast, MUA - free: session mean {g:.3f} [{glo:.3f}, {ghi:.3f}] '
+          f'({ns} sessions); Mann-Whitney p = {p:.3g}')
     plt.show()
 
 
 def plot_site_distance(results, save_path, label='all birds', bin_width=0.02):
     '''
     Left: correlation with each site's check template vs distance from the
-    upcoming site (mean +/- SEM over event-site pairs), MUA events and free
-    windows. Right: r(upcoming site) - mean r(other sites), MUA events vs free windows.
+    upcoming site, pooled over sessions (95% CI, bootstrap over sessions),
+    MUA events and free windows. Middle: the within-session gap, MUA - free
+    (gray per session, black mean, shaded 95% CI over sessions). Right:
+    r(upcoming site) - mean r(other sites), with the session-mean gap drawn.
     '''
-    f, ax = plt.subplots(1, 2, figsize=(9, 3.5))
+    f, ax = plt.subplots(1, 3, figsize=(14, 3.8), gridspec_kw={'wspace': 0.35})
     centers_cm = PERCH_DIST_CENTERS * CONVERT_NORM_TO_CM
     bins_cm = PERCH_DIST_BINS * CONVERT_NORM_TO_CM
+    n_bins = len(centers_cm)
+    binned = {}
     for kind, off in [('MUA event', -0.4), ('free window', 0.4)]:
-        r = _pool(results, kind, 'r_site')
-        d = _pool(results, kind, 'dist')
-        ok = np.isfinite(r)
-        r, d = r[ok], d[ok]
-        idx = np.digitize(d, bins_cm) - 1
-        mean = np.array([r[idx == i].mean() if np.any(idx == i) else np.nan for i in range(len(centers_cm))])
-        sem = np.array([stats.sem(r[idx == i]) if np.sum(idx == i) > 1 else np.nan for i in range(len(centers_cm))])
-        ax[0].errorbar(centers_cm + off, mean, sem, fmt='o', ms=4, color=COLORS[kind],
-                       label=f'{kind} (n={r.size} pairs)')
+        sums, counts = [], []
+        for res in results:
+            r = np.asarray(res[kind]['r_site']).ravel()
+            d = np.asarray(res[kind]['dist']).ravel()
+            ok = np.isfinite(r)
+            idx = np.digitize(d[ok], bins_cm) - 1
+            sums.append(np.bincount(idx, weights=r[ok], minlength=n_bins)[:n_bins])
+            counts.append(np.bincount(idx, minlength=n_bins)[:n_bins])
+        binned[kind] = (sums, counts)
+        mean, lo, hi = _boot_binned(sums, counts)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            for S_, C_ in zip(sums, counts):
+                ax[0].plot(centers_cm + off, S_ / C_, '-', color=COLORS[kind], lw=0.5, alpha=0.25)
+        ax[0].errorbar(centers_cm + off, mean, [mean - lo, hi - mean], fmt='o', ms=4, color=COLORS[kind],
+                       label=f'{kind} ({len(results)} sessions)')
     ax[0].axhline(0, color='k', lw=0.5)
     ax[0].set_xlabel('distance from upcoming check site (cm)')
     ax[0].set_ylabel('correlation with site check template')
-    ax[0].legend(frameon=False, fontsize=8)
+    ax[0].legend(**LEGEND_BELOW)
+
+    with np.errstate(invalid='ignore', divide='ignore'):
+        gaps = np.array([Sm / Cm - Sf / Cf for (Sm, Cm), (Sf, Cf)
+                         in zip(zip(*binned['MUA event']), zip(*binned['free window']))])
+    ram.gap_panel(ax[1], centers_cm, gaps, results, label,
+                  'distance from upcoming check site (cm)', 'MUA - free, within session', n_boot=N_BOOT)
 
     d_all = {k: _pool(results, k, 'd_site') for k in ['MUA event', 'free window']}
     both = np.concatenate(list(d_all.values()))
     both = both[np.isfinite(both)]
-    lo = min(-0.5, np.floor(both.min() / bin_width) * bin_width) if both.size else -0.5
-    hi = max(0.5, np.ceil(both.max() / bin_width) * bin_width) if both.size else 0.5
-    bins = np.arange(lo, hi + bin_width / 2, bin_width)
-    p = _mwu(d_all['MUA event'], d_all['free window'])
+    lo_ = min(-0.5, np.floor(both.min() / bin_width) * bin_width) if both.size else -0.5
+    hi_ = max(0.5, np.ceil(both.max() / bin_width) * bin_width) if both.size else 0.5
+    bins = np.arange(lo_, hi_ + bin_width / 2, bin_width)
     for kind, style in [('MUA event', dict(alpha=0.9)), ('free window', dict(histtype='step', lw=1))]:
         d = d_all[kind]
         d = d[np.isfinite(d)]
-        if d.size == 0:
-            continue
-        ax[1].hist(d, bins=bins, color=COLORS[kind], label=f'{kind} (n={d.size}), mean = {d.mean():.3f}', **style)
-        ax[1].axvline(d.mean(), color=COLORS[kind], ls='--', lw=1.5)
-    ax[1].set_title(f'Mann-Whitney p = {p:.3g}', fontsize=9, loc='left')
-    ax[1].axvline(0, color='k', lw=0.5)
-    ax[1].set_xlabel('r(upcoming site) - mean r(other sites)')
-    ax[1].set_ylabel('count')
-    ax[1].legend(**LEGEND_KW)
+        if d.size:
+            ax[2].hist(d, bins=bins, color=COLORS[kind], label=f'{kind} (n={d.size})', **style)
+    g, glo, ghi, ns = ram.session_mean_ci([res['MUA event']['d_site'] for res in results],
+                                          [res['free window']['d_site'] for res in results])
+    ram.mean_ci_vline(ax[2], g, glo, ghi, color='k', label=f'MUA - free, mean of {ns} sessions, 95% CI')
+    ax[2].axvline(0, color='k', lw=0.5)
+    ax[2].set_xlabel('r(upcoming site) - mean r(other sites)')
+    ax[2].set_ylabel('count')
+    ax[2].legend(**LEGEND_BELOW)
     for a in ax:
         a.spines[['top', 'right']].set_visible(False)
-    f.suptitle(_title(results, label), fontsize=10, y=1.05)
+    f.suptitle(_title(results, label), fontsize=10, y=1.02)
     f.savefig(save_path, dpi=300, bbox_inches='tight'); print(f'saved {os.path.abspath(save_path)}')
+    p = _mwu(d_all['MUA event'], d_all['free window'])
+    print(f'[{label}] site contrast, MUA - free: session mean {g:.3f} [{glo:.3f}, {ghi:.3f}] '
+          f'({ns} sessions); Mann-Whitney p = {p:.3g}')
     plt.show()
 
 
@@ -442,7 +511,8 @@ if __name__ == '__main__':
 
     if results:
         tag = (f'T{T_BEFORE_S}s_mua{int(round((MUA_WINDOW[1] - MUA_WINDOW[0]) * 1000))}ms_'
-               f'ev{int(round((EVENT_WINDOW[1] - EVENT_WINDOW[0]) * 1000))}ms_{NORMALIZE}')
+               f'ev{int(round((EVENT_WINDOW[1] - EVENT_WINDOW[0]) * 1000))}ms_{NORMALIZE}'
+               + ('_loo' if LEAVE_ONE_OUT else ''))
         for bird in data_dict:
             br = [r for r in results if r['bird'] == bird]
             if not br:

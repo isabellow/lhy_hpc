@@ -42,6 +42,10 @@ from sklearn.decomposition import PCA
 from sklearn.mixture import GaussianMixture
 from sklearn.metrics import silhouette_score, adjusted_mutual_info_score
 
+import sys
+sys.path.append("..//utils/")
+sys.path.append("..//neural/")
+
 import remote_activation_mua as ram      # parameters and vector-building helpers
 from event_psth import window_frames
 import cell_filters
@@ -58,16 +62,20 @@ FPS = 50
 DT = 1 / FPS
 MAX_CHECK_DUR = 1.5               # s
 EVENT_WINDOW = (0.1, 0.4)         # s relative to check onset
-VISIT_WINDOW = (-0.5, 0.1)       # s relative to perch arrival (get_visits_refined)
+VISIT_WINDOW = (-0.5, 0.12)       # s relative to perch arrival (get_visits_refined)
 MUA_WINDOW = (-0.04, 0.04)        # s around the MUA peak
 MUA_VECTOR = 'window'             # 'window' | 'event' (start:end)
 
 MUA_METHOD = 'mean_z'             # 'sum' | 'mean_z' | 'coactive', see remote_activation_mua.mua_trace
 MUA_SMOOTH_S = 0.02
-MUA_THRESH_SD = 2.0
+MUA_THRESH_SD = 1.5
 MUA_EDGE_SD = 0.0
 MUA_MIN_DUR_S = 0.0
-MUA_MIN_GAP_S = 0.0
+MUA_MIN_GAP_S = 0.04
+MUA_FREE_RULE = 'peak'
+MUA_FREE_HALF_FRAMES = 2          # for MUA_FREE_RULE = 'peak'
+FREE_SPACING_S = MUA_WINDOW[1] - MUA_WINDOW[0]   # min spacing between free (control) windows: no overlap
+FREE_MAX_SD = None                # control windows only where the detection trace < this SD; None = no limit           # 'event' (whole excursion free) | 'peak', see remote_activation_mua
 INTERACTION_PAD_S = 0.1
 BUSY_WITH = ('site', 'feeder', 'eating', 'visit')
 
@@ -78,8 +86,8 @@ SD_BIN_FRAMES = 10                # frames summed before measuring each cell's S
 
 # cell selection, as in pca_dimensionality (cell_filters.select_cells), then rate filter
 LHY_ONLY = True                   # keep only cells in or near LHy ('in_lhy')
-KEEP_CLUSTERS = [-1, 2, 3, 4, 5]  # waveform clusters to keep; None keeps all
-MIN_WIDTH_MS = None
+KEEP_CLUSTERS = [-1, 1, 3, 4, 5, 6]  # waveform clusters to keep; None keeps all
+MIN_WIDTH_MS = 0.1
 MIN_ABS_ASYMMETRY = None
 CELL_FILTERS = dict(use_stim_filter=False, fr_thresh=1.0, cell_type='all')
 
@@ -98,7 +106,7 @@ MIN_CELLS = 20
 MIN_EVENTS = 10                   # pooled checks, visits, and MUA events each >= this
 
 TYPES = ['cached check', 'empty check', 'visit', 'free window', 'MUA event']
-COLORS = dict(ram.COLORS, **{'free window': 'xkcd:light gray', 'MUA event': 'xkcd:purple'})
+COLORS = dict(ram.COLORS, **{'free window': 'xkcd:light gray'})   # MUA event = xkcd:scarlet from ram
 BEHAVIOR_GROUPS = {'check': ['cached check', 'empty check'],   # used to name clusters
                    'visit': ['visit'],
                    'free': ['free window']}
@@ -130,10 +138,11 @@ def collect_session_vectors(data_dict, bird, session_id):
                                      visit_window=VISIT_WINDOW, busy_with=BUSY_WITH)
     pad = int(round(INTERACTION_PAD_S / DT))
     free_mask = ~ram.intervals_to_mask(*events['busy'], n_frames, pad_frames=pad)
-    mua_start, mua_end, mua_peak, _ = ram.detect_mua_events(
+    mua_start, mua_end, mua_peak, mua_z = ram.detect_mua_events(
         spike_fr, free_mask, DT, smooth_s=MUA_SMOOTH_S, thresh_sd=MUA_THRESH_SD,
         edge_sd=MUA_EDGE_SD, min_dur_s=MUA_MIN_DUR_S, min_gap_s=MUA_MIN_GAP_S,
-        method=MUA_METHOD)
+        method=MUA_METHOD, free_rule=MUA_FREE_RULE,
+        free_half_frames=MUA_FREE_HALF_FRAMES)
 
     norm_fr = ram.normalize_rates(spike_fr, how=NORMALIZE, std_reg=STD_REG,
                                   sd_bin_frames=SD_BIN_FRAMES, dt=DT)
@@ -158,7 +167,9 @@ def collect_session_vectors(data_dict, bird, session_id):
         else:
             add(np.stack([norm_fr[:, s:e].mean(axis=1) for s, e in zip(mua_start, mua_end)]),
                 mua_peak, 'MUA event')
-        free_c = ram.sample_free_centers(free_mask, mua_start, mua_end, mua_win, mua_peak.size, rng=RNG)
+        free_c = ram.sample_free_centers(free_mask, mua_start, mua_end, mua_win, mua_peak.size, rng=RNG,
+                                      z=mua_z, max_sd=FREE_MAX_SD,
+                                      min_spacing=int(round(FREE_SPACING_S / DT)))
         v, ok = ram.pop_vectors(norm_fr, free_c, mua_win)
         add(v, free_c[ok], 'free window')
 
@@ -295,9 +306,9 @@ def plot_session(res, save_path):
     ax.axvline(k, color='xkcd:gray', ls='--', lw=1)
     ax.set_xlabel('k'); ax.set_ylabel('BIC - min BIC'); ax.set_title('model selection', fontsize=10)
     ax2 = ax.twinx()
-    ax2.plot(ks, res['sil'], '.-', color='xkcd:purple')
-    ax2.set_ylabel('silhouette', color='xkcd:purple')
-    ax2.tick_params(axis='y', colors='xkcd:purple')
+    ax2.plot(ks, res['sil'], '.-', color='xkcd:teal')
+    ax2.set_ylabel('silhouette', color='xkcd:teal')
+    ax2.tick_params(axis='y', colors='xkcd:teal')
 
     # composition matrix
     ax = f.add_subplot(gs[1, 0])

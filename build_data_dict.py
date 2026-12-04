@@ -183,8 +183,8 @@ WF_CLUSTER_SETTINGS = dict(
         ('lobe_log_ratio', False),   # asymmetry without the pile-up at +-1
     ],
     polarities=(-1, 0, 1),
-    n_clusters=6,                 # read the BIC curve first, then fix it
-    max_k=8,
+    n_clusters=7,                 # read the BIC curve first, then fix it
+    max_k=9,
     min_posterior=0.7,
     outlier_pct=1.0,
     min_frac_stable=0.05,
@@ -1116,7 +1116,7 @@ def build_or_update_session_data(new_bird_ids=None, exclude_bird_ids=None,
     np.save(DATA_FILE, data_dict)
 
     print("\n=== cell-type clustering ===")
-    data_dict = waveform_analysis.cluster_waveform_features(data_dict, overwrite=overwrite, **WF_CLUSTER_SETTINGS)
+    data_dict = waveform_analysis.cluster_waveform_features(data_dict, overwrite=True, **WF_CLUSTER_SETTINGS)
     np.save(DATA_FILE, data_dict)
 
     print("\n=== anatomy / channel positions ===")
@@ -1155,8 +1155,8 @@ def build_or_update_session_data(new_bird_ids=None, exclude_bird_ids=None,
 
 if __name__ == "__main__":
     # Example: add a couple of new birds to an existing (or new) struct
-    build_or_update_session_data(new_bird_ids=None,
-                                    exclude_bird_ids=['PRL142'], 
+    build_or_update_session_data(new_bird_ids=['CHC13'],
+                                    exclude_bird_ids=None, 
                                     overwrite=False)
 
 #     # Example: just pick up new sessions for birds already in the dict

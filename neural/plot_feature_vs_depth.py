@@ -52,7 +52,7 @@ title_size = 14
 axis_label = 12
 tick_label = 9
 ylims = [7010, 3990]
-xlims = [0, 1.2]          # width_ms is searched up to 1.2 ms after the extremum
+xlims = [0, 1]          # width_ms is searched up to 1.2 ms after the extremum
 alpha_pts = 0.8
 size_pts = 6
 

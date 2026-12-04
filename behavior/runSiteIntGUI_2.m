@@ -7,7 +7,7 @@ close all
 addpath(genpath('C:\Users\ilow1\Documents\code\lhy_hpc\behavior\')) % GUI functions
 
 % root session directory
-sessionPath = 'Z:\Isabel\data\lhy_implants\CHC13\CHC13_261201';
+sessionPath = 'Z:\Isabel\data\lhy_implants\CHC13\CHC13_261203';
 cd(sessionPath),
 
 % cache locations and videos

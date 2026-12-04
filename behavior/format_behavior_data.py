@@ -1191,6 +1191,90 @@ def get_eating_bouts(count_data):
     eat_offsets = np.asarray(count_data['endBeakPerch']).astype(int)
     return eat_onsets, eat_offsets
 
+
+# defaults mirror count_arena_interactions in get_site_interactions.py.  Only
+# the params that feed the beak-on-feet state are needed here.
+FEET_PECK_PARAMS = dict(
+    reproj_thresh=10,             # max reprojection error for a valid frame (px)
+    speed_thresh=1 / 2,           # feet 'not moving' (norm units/s)
+    beak_foot_dist_thresh=0.03,   # beak close enough to the feet to count as eating
+    state_median_win=5,           # median filter on the state, to kill blips
+)
+
+
+def get_feet_pecks(data_dir, arena_data, pred_file, params=None,
+                   pos_file='posture_pos_smooth.npy',
+                   vel_file='posture_vel_smooth.npy', return_state=False):
+    '''
+    Every individual beak-on-feet touch ("peck"), WITHOUT merging.
+
+    Same idea as get_beak_site_touches, for the "Beak on feet" state of
+    get_site_interactions.py: same keypoints, thresholds and median filter.
+    get_site_interactions.py merges consecutive touches into the eating bouts
+    saved in count_data (newBeakPerch / endBeakPerch, see get_eating_bouts);
+    here each contiguous run of the state is its own peck.
+
+    One difference from get_site_interactions.py: which perch the bird is on
+    doesn't matter for a peck, so the state is "beak over any perch" (one
+    column) rather than one column per perch.
+
+    Params
+    ------
+    data_dir : str
+        session behavior_data folder, as passed to load_behavior_data
+    arena_data : dict
+        arena objects, e.g. loadmat(f'{arena_dir}{arena_items_file}',
+        squeeze_me=True).  Uses 'perch_w_site' and 'perch_no_site'.
+    pred_file : str
+        pose model output in data_dir ('<pred_date>_posture_2stage_face.npy'),
+        for the body reprojection error
+    params : dict or None
+        overrides for FEET_PECK_PARAMS
+    return_state : bool
+        also return the (n_frames,) bool beak-on-feet state
+
+    Returns
+    -------
+    peck_onsets, peck_offsets : int arrays, shape (n_pecks,)
+        first frame of the peck and the frame after the last one (half-open),
+        sorted by onset
+    beak_on_feet : bool array (n_frames,)   only if return_state
+    '''
+    p = dict(FEET_PECK_PARAMS)
+    if params is not None:
+        p.update(params)
+
+    # beak / foot position and foot speed, as in count_arena_interactions
+    smooth_pts = np.load(f'{data_dir}{pos_file}')      # frames x keypoints x xyz
+    beak_pos = np.mean(smooth_pts[:, [0, 1]], axis=1)
+    foot_pos = np.mean(smooth_pts[:, [10, 14]], axis=1)
+    beak_foot_dist = np.sqrt(np.sum((beak_pos - foot_pos) ** 2, axis=1))
+    foot_speed = get_foot_speed(data_dir, vel_file=vel_file)
+    results = np.load(f'{data_dir}{pred_file}', allow_pickle=True).item()['results']
+    body_reproj_error = results['com_rep_err'][:, 1]
+
+    # frame filters
+    valid_frames = body_reproj_error < p['reproj_thresh']
+    feet_still = foot_speed < p['speed_thresh']
+    beak_near_feet = beak_foot_dist < p['beak_foot_dist_thresh']
+
+    # beak over any perch (cache-site perches and feeder perches)
+    beak_on_perch = np.zeros(beak_pos.shape[0], dtype=bool)
+    for perch in list(arena_data['perch_w_site']) + list(arena_data['perch_no_site']):
+        beak_on_perch |= Path(np.array(perch['ConvexHull'])).contains_points(beak_pos[:, :2])
+
+    # same median filter on the state as get_site_interactions.py
+    beak_on_feet = beak_on_perch & beak_near_feet & feet_still & valid_frames
+    beak_on_feet = medfilt(beak_on_feet.astype(float),
+                           kernel_size=int(p['state_median_win'])).astype(bool)
+
+    # contiguous runs of the state
+    d = np.diff(np.concatenate(([0], beak_on_feet.astype(int), [0])))
+    peck_onsets, peck_offsets = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+    if return_state:
+        return peck_onsets, peck_offsets, beak_on_feet
+    return peck_onsets, peck_offsets
+
 ''' Classify feeder interactions '''
 def get_feeder_ints(count_data, use_beak=True, feeder_perches=np.asarray([84, 85, 86, 87])):
     '''
