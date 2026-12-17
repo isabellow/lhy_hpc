@@ -72,7 +72,7 @@ overlap_pad = 0.2              # s
 # classifier re-weights classes to balance and AUC is imbalance-insensitive, so
 # time_match_window=None (use everything) is also valid, but then the decoder
 # can learn session time rather than expectation.
-time_match_window = 60*5        # s; None = use every cached and empty check
+time_match_window = 60*30        # s; None = use every cached and empty check
 match_ratio = 3                # empty checks per cached check (ignored if None above)
 min_per_class = 4              # events of the rarer class per session (after matching)
 

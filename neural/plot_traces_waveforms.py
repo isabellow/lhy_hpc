@@ -12,8 +12,8 @@ data_file = f"{root_dir}good_session_data.npy"
 session_info_file = f"{root_dir}good_sessions.xlsx"
 
 ''' Data params '''
-bird = 'PRL142'
-session_ids = ['261118', '261120']   # list of session IDs, or None for every session of this bird
+bird = 'TRQ82'
+session_ids = ['260813']   # list of session IDs, or None for every session of this bird
 data_dict = np.load(data_file, allow_pickle=True).item()
 # example_cells = np.asarray([2]) # example cell IDs (KS IDs differ across sessions,
 #                                 # so only use this with a single session)

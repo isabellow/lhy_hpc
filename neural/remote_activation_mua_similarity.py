@@ -86,7 +86,7 @@ MIN_PAIR_LAG_S = FREE_SPACING_S                  # pairs closer than this share 
 LAG_BINS_S = np.array([MIN_PAIR_LAG_S, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1200])  # bin edges, part A
 MAX_LAG_S = LAG_BINS_S[-1]
 N_BOOT = 1000                     # bootstrap resamples over sessions for CIs
-GAP_UNITS = 'r'                   # right panel of the lag figure: 'r' = MUA - free correlation per
+GAP_UNITS = 'sd'                   # right panel of the lag figure: 'r' = MUA - free correlation per
                                   # session; 'sd' = that difference divided by the SD of the
                                   # session's free-pair correlations in the bin (effect size)
 

@@ -14,19 +14,27 @@ and the reactivation-strength measure of Peyrache et al. 2009:
      whose eigenvalues exceed a null (EIG_NULL): the largest eigenvalue after
      circularly shifting each cell's epoch activity (default), or the analytic
      Marchenko-Pastur bound. None above = no assemblies in that session.
-  3. Rotate the kept components with FastICA (sklearn). Each assembly is a
-     signed, unit-norm weight vector over cells: suppressed cells get
-     negative weights, so "down" cells are members too.
-  4. Reactivation strength R(t) = z(t)^T P z(t), with P = w w^T and its
-     diagonal zeroed (one cell alone cannot drive it), for every frame of the
-     session. R(t) is continuous and needs no spike-count threshold.
+  3. METHOD = 'ica': rotate the kept components with FastICA (sklearn). Each
+     assembly is a signed, unit-norm weight vector over cells: suppressed
+     cells get negative weights, so "down" cells are members too.
+     METHOD = 'nmf': split each cell into an 'up' and a 'down' channel
+     (rectified z) and factorize the check epoch with NMF into that many
+     nonnegative patterns; a cell's signed weight is its up minus its down
+     loading, so suppressed cells are members here as well.
+  4. Activation for every frame of the session: for 'ica' the reactivation
+     strength R(t) = z(t)^T P z(t) with P = w w^T and its diagonal zeroed (one
+     cell alone cannot drive it); for 'nmf' the nonnegative least-squares
+     loading of the rectified activity on the fixed patterns. Both are
+     continuous and need no spike-count threshold; 'R' below means either.
   5. Free-time R(t) is compared with (a) R(t) of assemblies extracted the same
      way from VISIT_WINDOW around perch arrivals (same number of frames; a
-     behavioral control) and (b) a chance level (NULL_METHOD):
-     circular time shifts of each cell, which keep every weight and every
-     cell's statistics but break co-fluctuation, or cell-shuffled weights.
-     Assembly "events" are free-time R(t) peaks above the PEAK_PCT percentile
-     of the null R. R_SMOOTH_FRAMES sets the timescale on which co-activation
+     behavioral control) and (b) a chance level (NULL_METHOD) built from
+     free-time activity only: circular time shifts of each cell within the
+     free frames, which keep every weight and every cell's free-time
+     statistics but break co-fluctuation, or cell-shuffled weights.
+     Assembly "events" are free-time runs of R(t) above the PEAK_PCT percentile
+     of the null R and above PEAK_CHECK_FRAC of the assembly's own peak mean
+     R(t) over checks (a check-like level of engagement). R_SMOOTH_FRAMES sets the timescale on which co-activation
      is measured in free time.
 
 Per session the script saves <data_dir>assembly_reactivation.npy with the
@@ -39,7 +47,7 @@ import os
 import numpy as np
 import matplotlib.pyplot as plt
 import warnings
-from sklearn.decomposition import FastICA
+from sklearn.decomposition import FastICA, NMF
 from sklearn.exceptions import ConvergenceWarning
 from scipy.ndimage import uniform_filter1d
 
@@ -78,6 +86,13 @@ CELL_FILTERS = dict(use_stim_filter=False, fr_thresh=1.0, cell_type='all')
 MIN_CELLS = 10
 
 # assemblies
+METHOD = 'nmf'                    # 'ica': PCA + ICA (Lopes-dos-Santos 2013), signed weights, R = z'Pz
+                                  # 'nmf': NMF on rectified activity (each cell split into an 'up' and a
+                                  #        'down' channel so suppressed cells can belong to a pattern);
+                                  #        activation = nonnegative least squares with the patterns fixed.
+                                  #        Number of patterns = the eigenvalue count (or K_NMF)
+K_NMF = None                      # 'nmf' only: fixed number of patterns; None = eigenvalue count
+NULL_FRAMES = 50000               # free frames used for the chance level (speed; None = all)
 ASSEMBLY_WINDOW = (-0.2, 0.4)      # s relative to check onset, used to BUILD the assemblies;
                                   # try (-0.2, 0.1) etc.
 ASSEMBLY_BIN_FRAMES = 3           # bin size (frames) for the correlation matrix the assemblies are
@@ -87,16 +102,21 @@ R_SMOOTH_FRAMES = ASSEMBLY_BIN_FRAMES   # timescale (frames) of the free-time re
 NULL_METHOD = 'shift'             # chance level for R: 'shift' = circularly shift each cell's activity by
                                   # its own random lag (keeps every cell's weight and statistics, breaks
                                   # co-fluctuation); 'shuffle' = permute the weights across cells
-CHECK_TYPES = ('cached check', 'empty check')    # 'empty check', 'cached check', or both
+CHECK_TYPES = ('cached check', 'empty check')   # one type: ('empty check',) -- note the comma
 MIN_CHECKS = 20
 PSTH_WINDOW = (-0.5, 0.5)         # s around check onset for the check PSTH and each assembly's
                                   # activation time course. Cells are sorted by the time of their peak
                                   # on alternate checks (half 0) and plotted on the other half (half 1),
                                   # as in plot_summary_empty_checks; assemblies are numbered by the time
                                   # of their peak mean R(t) in this window
-MIN_CHECK_R_FRAC = 0.15           # drop assemblies whose peak mean R(t) over checks is below this
+MIN_CHECK_R_FRAC = 0.25           # drop assemblies whose peak mean R(t) over checks is below this
                                   # fraction of the strongest assembly's peak in the session (None = keep all)
-PEAK_PCT = 99                     # free-time R above this percentile of shuffled R is an assembly event
+PEAK_PCT = 99                     # chance level, per assembly: this percentile of the assembly's null R
+PEAK_CHECK_FRAC = 0.25            # and a check-like level: null floor (median) + this fraction of the way
+                                  # from the floor to the assembly's peak mean R(t) over checks;
+                                  # None = chance level only. Stated on ICA's squared scale (R = z'Pz);
+                                  # for NMF, whose loading is the linear projection, the square root is
+                                  # applied so the same number means the same level of engagement
 PEAK_MIN_GAP_S = 0.1              # merge assembly peaks closer than this
 N_SHUFFLE = 50                    # null repeats (shifts or shuffles) for the chance level
 ICA_RESTARTS = 10                 # FastICA restarts until one converges
@@ -135,16 +155,21 @@ def epoch_matrix(norm_fr, onsets, window, bin_frames=ASSEMBLY_BIN_FRAMES):
     return np.concatenate(chunks, axis=1) if chunks else np.zeros((n_cells, 0))
 
 
-def detect_assemblies(X, rng=RNG, verbose=False):
-    '''
-    Lopes-dos-Santos et al. 2013. X: (n_cells, T). Returns weights
-    (n_cells, n_assemblies), unit norm, largest-magnitude weight positive;
-    empty if no eigenvalue exceeds the EIG_NULL threshold.
-    '''
-    n_cells, T = X.shape
+def standardize(X):
+    """ z-score each row; a flat row becomes all zeros """
     sd = X.std(axis=1, keepdims=True)
-    sd[sd < 1e-6] = np.inf                      # a cell flat in the epoch contributes nothing
-    Z = (X - X.mean(axis=1, keepdims=True)) / sd
+    sd[sd < 1e-6] = np.inf
+    return (X - X.mean(axis=1, keepdims=True)) / sd
+
+
+def rectify(Z):
+    """ (n_cells, T) signed -> (2 n_cells, T) nonnegative: 'up' channels then 'down' channels """
+    return np.concatenate([np.maximum(Z, 0), np.maximum(-Z, 0)], axis=0)
+
+
+def n_components(Z, rng=RNG, verbose=False):
+    """ number of eigenvalues of the cell correlation matrix above the EIG_NULL threshold """
+    n_cells, T = Z.shape
     C = Z @ Z.T / T
     evals, evecs = np.linalg.eigh(C)
     if EIG_NULL == 'mp':
@@ -161,57 +186,94 @@ def detect_assemblies(X, rng=RNG, verbose=False):
     if verbose:
         top5 = ', '.join(f'{v:.2f}' for v in evals[::-1][:5])
         print(f'      eigenvalues (top 5): {top5}; threshold {lam_max:.2f} ({EIG_NULL}) -> {int(keep.sum())} kept')
-    k = int(keep.sum())
+    return int(keep.sum()), evecs[:, keep], Z
+
+
+def detect_assemblies(X, rng=RNG, verbose=False):
+    """
+    X: (n_cells, T) activity in the check (or visit) epoch. Returns
+    (weights, model): weights (n_cells, k) signed, unit norm, largest-magnitude
+    weight positive; model is None for ICA and the fitted NMF for 'nmf'
+    (needed to compute activations). k = 0 when nothing passes the
+    eigenvalue threshold.
+    """
+    k, V, Z = n_components(standardize(X), rng=rng, verbose=verbose)
+    n_cells = X.shape[0]
+    if METHOD == 'nmf' and K_NMF is not None:
+        k = K_NMF
     if k == 0:
-        return np.zeros((n_cells, 0))
-    V = evecs[:, keep]                                   # (n_cells, k)
-    if k == 1:
-        W = V
+        return np.zeros((n_cells, 0)), None
+
+    if METHOD == 'ica':
+        if k == 1:
+            W = V
+        else:
+            proj = V.T @ Z                                   # (k, T)
+            # tight tolerance and several restarts, keeping the fit whose sources are
+            # most non-Gaussian (ICA's own objective): a loose or unlucky fit stops at
+            # mixtures (sum / difference) of the true assemblies
+            best, best_score = None, -np.inf
+            for attempt in range(ICA_RESTARTS):
+                ica = FastICA(n_components=k, random_state=int(rng.integers(1 << 31)), max_iter=5000, tol=1e-6)
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', ConvergenceWarning)
+                    S = ica.fit_transform(proj.T)
+                S = (S - S.mean(axis=0)) / S.std(axis=0)
+                score = np.abs((S ** 4).mean(axis=0) - 3).sum()
+                if score > best_score:
+                    best, best_score = ica, score
+            W = V @ best.components_.T                       # (n_cells, k)
+        model = None
+    elif METHOD == 'nmf':
+        # patterns over the 2n rectified channels; a cell's signed weight is up - down
+        model = NMF(n_components=k, init='nndsvda', max_iter=1000, random_state=0)
+        model.fit(rectify(Z).T)                              # samples = time bins
+        H = model.components_                                # (k, 2 n_cells)
+        W = (H[:, :n_cells] - H[:, n_cells:]).T              # (n_cells, k)
     else:
-        proj = V.T @ Z                                   # (k, T)
-        # tight tolerance and several restarts, keeping the fit whose sources are
-        # most non-Gaussian (ICA's own objective): a loose or unlucky fit stops at
-        # mixtures (sum / difference) of the true assemblies, which are closer
-        # to Gaussian than the assemblies themselves
-        best, best_score = None, -np.inf
-        for attempt in range(ICA_RESTARTS):
-            ica = FastICA(n_components=k, random_state=int(rng.integers(1 << 31)), max_iter=5000, tol=1e-6)
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore', ConvergenceWarning)
-                S = ica.fit_transform(proj.T)            # (T, k) sources
-            S = (S - S.mean(axis=0)) / S.std(axis=0)
-            score = np.abs((S ** 4).mean(axis=0) - 3).sum()   # summed |excess kurtosis|
-            if score > best_score:
-                best, best_score = ica, score
-        W = V @ best.components_.T                       # (n_cells, k)
-    W /= np.linalg.norm(W, axis=0, keepdims=True)
+        raise ValueError(f'unknown METHOD {METHOD!r}')
+
+    W = W / np.linalg.norm(W, axis=0, keepdims=True)
     flip = np.sign(W[np.argmax(np.abs(W), axis=0), np.arange(W.shape[1])])
-    return W * flip
+    if METHOD == 'ica':
+        W = W * flip
+    return W, model
 
 
-def reactivation_strength(Z, W):
+def activation(Z, W, model=None):
     '''
-    R(t) = z^T P z with P = w w^T minus its diagonal, for each column of W.
-    Z: (n_cells, n_frames). Returns (n_assemblies, n_frames).
+    Per-assembly activation over time, (n_assemblies, n_frames).
+      ICA: R(t) = z^T P z with P = w w^T minus its diagonal (Peyrache 2009)
+      NMF: nonnegative least squares of the rectified activity on the fixed
+           patterns, i.e. how much of each pattern is present at each frame
     '''
+    if W.shape[1] == 0:
+        return np.zeros((0, Z.shape[1]))
+    if METHOD == 'nmf':
+        return model.transform(rectify(Z).T).T
     proj = W.T @ Z                                       # (k, n_frames)
     return proj ** 2 - (W ** 2).T @ Z ** 2
 
 
 def find_peaks(R, free_mask, thresh, min_gap_frames):
-    ''' free-time frames where R exceeds thresh, keeping the local maximum of each run '''
+    '''
+    Free-time runs where R exceeds thresh. Returns (peaks, starts, ends): the
+    local maximum of each run and the run's extent; runs closer than
+    min_gap_frames are merged.
+    '''
     above = (R > thresh) & free_mask
     d = np.diff(np.concatenate(([0], above.astype(int), [0])))
     starts, ends = np.where(d == 1)[0], np.where(d == -1)[0]
-    peaks = [s + int(np.argmax(R[s:e])) for s, e in zip(starts, ends)]
-    merged = []
-    for p in peaks:
-        if merged and p - merged[-1] < min_gap_frames:
-            if R[p] > R[merged[-1]]:
-                merged[-1] = p
+    runs = []
+    for s_, e_ in zip(starts, ends):
+        if runs and s_ - runs[-1][1] < min_gap_frames:
+            runs[-1][1] = e_
         else:
-            merged.append(p)
-    return np.asarray(merged, dtype=int)
+            runs.append([s_, e_])
+    starts = np.array([r[0] for r in runs], dtype=int)
+    ends = np.array([r[1] for r in runs], dtype=int)
+    peaks = np.array([s_ + int(np.argmax(R[s_:e_])) for s_, e_ in runs], dtype=int)
+    return peaks, starts, ends
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +304,8 @@ def analyze_session(data_dict, bird, session_id):
     pad = int(round(INTERACTION_PAD_S / DT))
     free_mask = ~ram.intervals_to_mask(*events['busy'], n_frames, pad_frames=pad)
 
-    check_on = np.concatenate([events[t] for t in CHECK_TYPES])
+    check_types = (CHECK_TYPES,) if isinstance(CHECK_TYPES, str) else tuple(CHECK_TYPES)
+    check_on = np.concatenate([events[t] for t in check_types])
     visit_on = events['visit'][0]
     if check_on.size < MIN_CHECKS:
         print(f'  skipping {bird}_{session_id}: {check_on.size} checks')
@@ -254,52 +317,79 @@ def analyze_session(data_dict, bird, session_id):
 
     # assemblies from checks, and from an equal amount of visit data as control
     X_check = epoch_matrix(norm_fr, check_on, win)
-    W = detect_assemblies(X_check, verbose=True)
+    W, model = detect_assemblies(X_check, verbose=True)
     vis_win = window_frames(*VISIT_WINDOW, DT)[:2]     # visit (control) assemblies use VISIT_WINDOW
     X_visit = epoch_matrix(norm_fr, RNG.permutation(visit_on), vis_win)[:, :X_check.shape[1]]
-    W_visit = detect_assemblies(X_visit) if X_visit.shape[1] >= n_cells else np.zeros((n_cells, 0))
+    W_visit, model_visit = (detect_assemblies(X_visit) if X_visit.shape[1] >= n_cells
+                            else (np.zeros((n_cells, 0)), None))
     if W.shape[1] == 0:
         print(f'  {bird}_{session_id}: {n_cells} cells, {check_on.size} checks, no check assemblies')
         return None
 
     # reactivation strength over the session (z-scored activity, same scale everywhere)
-    sd = norm_fr.std(axis=1, keepdims=True)
-    sd[sd < 1e-6] = np.inf
-    Z = (norm_fr - norm_fr.mean(axis=1, keepdims=True)) / sd
+    Z = standardize(norm_fr)
     if R_SMOOTH_FRAMES > 1:                               # reactivation timescale
         Z = uniform_filter1d(Z, R_SMOOTH_FRAMES, axis=1, mode='nearest')
-    R = reactivation_strength(Z, W)                       # (k, n_frames)
+    R = activation(Z, W, model)                           # (k, n_frames)
 
     # number the assemblies by the time of their peak mean R(t) around check onset
     psth_win = window_frames(*PSTH_WINDOW, DT)[:2]
     R_check = np.stack([event_psth(R[a][None], check_on, psth_win, dt=1.0)[0][0] for a in range(W.shape[1])])
-    a_order = np.argsort(np.argmax(R_check, axis=1))
-    W, R, R_check = W[:, a_order], R[a_order], R_check[a_order]
+    a_keep = np.argsort(np.argmax(R_check, axis=1))      # component index, in display order
 
     # drop assemblies that are hardly active during checks
     n_found = W.shape[1]
     if MIN_CHECK_R_FRAC is not None:
-        peak_R = R_check.max(axis=1)
-        strong = peak_R >= MIN_CHECK_R_FRAC * peak_R.max()
-        W, R, R_check = W[:, strong], R[strong], R_check[strong]
-    R_visit = reactivation_strength(Z, W_visit) if W_visit.shape[1] else np.zeros((0, n_frames))
-    null = []
-    for _ in range(N_SHUFFLE):
+        peak_R = R_check[a_keep].max(axis=1)
+        a_keep = a_keep[peak_R >= MIN_CHECK_R_FRAC * peak_R.max()]
+    W_all, model_all = W, model                            # the fitted set (NMF transform returns all of it)
+    W, R, R_check = W[:, a_keep], R[a_keep], R_check[a_keep]
+    R_visit = activation(Z, W_visit, model_visit)
+    # chance level from FREE-TIME activity only: the shift is applied within the
+    # free frames, so check and visit responses (the largest bursts) cannot be
+    # rolled into the null. Read out on a subsample of the free frames.
+    Z_free = Z[:, free_mask]
+    n_free = Z_free.shape[1]
+    sub = (np.sort(RNG.choice(n_free, NULL_FRAMES, replace=False))
+           if NULL_FRAMES is not None and n_free > NULL_FRAMES else np.arange(n_free))
+
+    def null_Z():
         if NULL_METHOD == 'shift':
-            Zs = np.stack([np.roll(z, lag) for z, lag in zip(Z, RNG.integers(n_frames, size=n_cells))])
-            null.append(reactivation_strength(Zs, W))
-        elif NULL_METHOD == 'shuffle':
-            null.append(reactivation_strength(Z, W[RNG.permutation(n_cells)]))
-        else:
-            raise ValueError(f'unknown NULL_METHOD {NULL_METHOD!r}')
-    R_null = np.stack(null)
+            return np.stack([np.roll(z, lag) for z, lag in zip(Z_free, RNG.integers(n_free, size=n_cells))])
+        if NULL_METHOD == 'shuffle':            # shuffle cells = shuffle weights across cells
+            return Z_free[RNG.permutation(n_cells)]
+        raise ValueError(f'unknown NULL_METHOD {NULL_METHOD!r}')
+
+    null = [activation(null_Z()[:, sub], W_all, model_all)[a_keep] for _ in range(N_SHUFFLE)]
     free_R = R[:, free_mask]
-    free_R_shuf = R_null[:, :, free_mask]
-    thresh = np.percentile(free_R_shuf, PEAK_PCT)         # one chance level per session
+    free_R_shuf = np.stack(null)                          # (N_SHUFFLE, k, n_sub)
+    # per-assembly chance level and null floor
+    thresh_null = np.percentile(free_R_shuf, PEAK_PCT, axis=(0, 2))
+    floor = np.median(free_R_shuf, axis=(0, 2))
+    # event threshold: chance level, and a check-like level measured from the floor
+    thresh = thresh_null.copy()
+    if PEAK_CHECK_FRAC is not None:
+        frac = np.sqrt(PEAK_CHECK_FRAC) if METHOD == 'nmf' else PEAK_CHECK_FRAC   # linear vs squared scale
+        thresh = np.maximum(thresh, floor + frac * (R_check.max(axis=1) - floor))
+    # excess over chance: how often free time is above the chance level, relative to the 1 - PEAK_PCT
+    # expected by chance (1 = chance). The mean of R is not informative for NMF (nonnegative loadings),
+    # so this is the statistic reported for both methods
+    chance = 1 - PEAK_PCT / 100
+    excess = (free_R > thresh_null[:, None]).mean(axis=1) / chance
+    # the same for the visit (control) assemblies, with their own null
+    if W_visit.shape[1]:
+        null_v = [activation(null_Z()[:, sub], W_visit, model_visit) for _ in range(N_SHUFFLE)]
+        thresh_null_v = np.percentile(np.stack(null_v), PEAK_PCT, axis=(0, 2))
+        excess_visit = (R_visit[:, free_mask] > thresh_null_v[:, None]).mean(axis=1) / chance
+    else:
+        excess_visit = np.zeros(0)
 
     # assembly events in free time, per assembly
     gap = int(round(PEAK_MIN_GAP_S / DT))
-    peaks = [find_peaks(R[a], free_mask, thresh, gap) for a in range(W.shape[1])]
+    found = [find_peaks(R[a], free_mask, thresh[a], gap) for a in range(W.shape[1])]
+    peaks = [f[0] for f in found]
+    event_starts = [f[1] for f in found]
+    event_ends = [f[2] for f in found]
     all_peaks = np.unique(np.concatenate(peaks)) if peaks else np.zeros(0, int)
     free_min = free_mask.sum() * DT / 60
 
@@ -320,28 +410,27 @@ def analyze_session(data_dict, bird, session_id):
                              for a in range(W.shape[1])])             # (k, n_checks)
     check_corr = np.corrcoef(check_peak_R) if W.shape[1] > 1 else np.ones((1, 1))
 
-    per_free_R = free_R.mean(axis=1)                               # (k,)
-    per_null_R = free_R_shuf.mean(axis=(0, 2)) if free_R_shuf.ndim == 3 else free_R_shuf.mean(axis=1)
     per_events = np.array([p.size for p in peaks])
 
     # for the GUI
     np.save(f'{data_dir}assembly_reactivation.npy',
-            dict(cluster_ids=cluster_ids, weights=W, R=R, thresh=thresh, peaks=peaks,
+            dict(cluster_ids=cluster_ids, weights=W, R=R, thresh=thresh, thresh_null=thresh_null,
+                 peaks=peaks, event_starts=event_starts, event_ends=event_ends,
                  window=ASSEMBLY_WINDOW, free_mask=free_mask))
 
     print(f'  {bird}_{session_id}: {n_cells} cells, {check_on.size} checks -> {W.shape[1]} check '
           f'assemblies kept of {n_found} found ({W_visit.shape[1]} visit assemblies); '
-          f'free-time R: check {free_R.mean():.3f}, '
-          f'visit {R_visit[:, free_mask].mean() if R_visit.size else np.nan:.3f}, '
-          f'{NULL_METHOD} null {free_R_shuf.mean():.3f}; {all_peaks.size} assembly events in '
-          f'{free_min:.0f} free min ({all_peaks.size / free_min:.1f} per min)')
+          f'free time above chance level, x chance: check ' + ', '.join(f'{e:.1f}' for e in excess) +
+          (f'; visit ' + ', '.join(f'{e:.1f}' for e in excess_visit) if excess_visit.size else '') +
+          f'; {all_peaks.size} assembly events in {free_min:.0f} free min ({all_peaks.size / free_min:.1f} per min)')
 
     return dict(bird=bird, session_id=session_id, n_cells=n_cells, cluster_ids=cluster_ids,
-                weights=W, weights_visit=W_visit, n_found=n_found, thresh=thresh, free_min=free_min,
+                weights=W, weights_visit=W_visit, n_found=n_found, thresh=thresh, thresh_null=thresh_null,
+                excess=excess, excess_visit=excess_visit, free_min=free_min,
                 free_R=free_R, free_R_visit=R_visit[:, free_mask],
-                free_R_shuf=free_R_shuf.reshape(-1, free_R.shape[1]), peaks=peaks, n_events=int(all_peaks.size),
+                free_R_shuf=free_R_shuf.reshape(-1, free_R_shuf.shape[-1]), peaks=peaks, n_events=int(all_peaks.size),
                 psth=psth_plot, psth_t=psth_t, order=order, R_check=R_check,
-                per_free_R=per_free_R, per_null_R=per_null_R, per_events=per_events,
+                per_events=per_events,
                 check_corr=check_corr, check_peak_R=check_peak_R)
 
 
@@ -402,16 +491,24 @@ def plot_session(res, save_path):
     for a in range(k):
         ax[1, 0].hist(res['free_R'][a], bins=bins, density=True, histtype='step', lw=1.2,
                       color=cmap(a % 10), label=f'check assembly {a}')
-    ax[1, 0].axvline(res['thresh'], color='k', ls='--', lw=1, label=f'event threshold ({PEAK_PCT}th pct of null)')
+    for a in range(k):
+        ax[1, 0].axvline(res['thresh_null'][a], color=cmap(a % 10), ls=':', lw=1)
+        ax[1, 0].axvline(res['thresh'][a], color=cmap(a % 10), ls='--', lw=1)
+    ax[1, 0].plot([], [], color='k', ls=':', lw=1, label=f'chance level ({PEAK_PCT}th pct of null)')
+    ax[1, 0].plot([], [], color='k', ls='--', lw=1, label='event threshold')
     ax[1, 0].set_yscale('log')
     ax[1, 0].set_xlabel('R(t), free time'); ax[1, 0].set_ylabel('density')
     ax[1, 0].legend(**LEGEND_BELOW)
 
-    # per assembly: free-time R vs null, and events per free minute
+    # per assembly: time above the chance level relative to chance (1 = chance), and events per free minute
     xa = np.arange(k)
-    ax[1, 1].bar(xa - 0.2, res['per_free_R'], 0.4, color=[cmap(a % 10) for a in range(k)], label='free-time R')
-    ax[1, 1].bar(xa + 0.2, np.broadcast_to(res['per_null_R'], (k,)), 0.4, color=COLORS['null'], label=f'{NULL_METHOD} null')
-    ax[1, 1].set_xticks(xa); ax[1, 1].set_xlabel('assembly'); ax[1, 1].set_ylabel('mean R(t), free time')
+    ax[1, 1].bar(xa, res['excess'], 0.5, color=[cmap(a % 10) for a in range(k)], label='check assemblies')
+    if res['excess_visit'].size:
+        ax[1, 1].axhline(res['excess_visit'].mean(), color=COLORS['visit assembly'], lw=1.2,
+                         label=f'visit assemblies (mean of {res["excess_visit"].size})')
+    ax[1, 1].axhline(1, color='k', ls=':', lw=1, label='chance')
+    ax[1, 1].set_xticks(xa); ax[1, 1].set_xlabel('assembly')
+    ax[1, 1].set_ylabel(f'free time above chance level\n(x chance)')
     ax2 = ax[1, 1].twinx()
     rate = res['per_events'] / res['free_min']
     ax2.plot(xa, rate, 'k_', ms=14, mew=2, label='events / free min')
@@ -439,7 +536,7 @@ def plot_session(res, save_path):
         if a is not None and a is not ax[1, 2]:
             a.spines[['top', 'right']].set_visible(False)
     f.suptitle(f"{res['bird']}_{res['session_id']}: {res['n_cells']} cells, {k} of {res['n_found']} check assemblies kept, "
-               f"{res['n_events']} assembly events in {res['free_min']:.0f} free min, window {ASSEMBLY_WINDOW} s",
+               f"{res['n_events']} assembly events in {res['free_min']:.0f} free min, window {ASSEMBLY_WINDOW} s ({METHOD})",
                fontsize=10, y=0.98)
     f.savefig(save_path, dpi=300, bbox_inches='tight'); print(f'saved {os.path.abspath(save_path)}')
     plt.close(f)
@@ -451,12 +548,12 @@ def plot_summary(results, save_path):
     y = np.arange(len(sess))
     f, ax = plt.subplots(1, 2, figsize=(9, 0.3 * len(results) + 1.8), sharey=True,
                          gridspec_kw={'width_ratios': [2, 1], 'wspace': 0.1})
-    for name, key, off in [('check assembly', 'free_R', -0.25), ('visit assembly', 'free_R_visit', 0),
-                           ('null', 'free_R_shuf', 0.25)]:
-        vals = [r[key].mean() if r[key].size else np.nan for r in results]
-        ax[0].barh(y + off, vals, 0.25, color=COLORS[name],
-                   label=name if name != 'null' else f'{NULL_METHOD} null')
-    ax[0].set_xlabel('mean free-time R(t)')
+    ax[0].barh(y - 0.2, [r['excess'].mean() for r in results], 0.4, color=COLORS['check assembly'],
+               label='check assemblies (mean over assemblies)')
+    ax[0].barh(y + 0.2, [r['excess_visit'].mean() if r['excess_visit'].size else np.nan for r in results], 0.4,
+               color=COLORS['visit assembly'], label='visit assemblies')
+    ax[0].axvline(1, color='k', ls=':', lw=1, label='chance')
+    ax[0].set_xlabel('free time above chance level (x chance)')
     ax[0].set_yticks(y); ax[0].set_yticklabels(sess, fontsize=8); ax[0].invert_yaxis()
     ax[0].legend(**LEGEND_BELOW)
     ax[1].barh(y, [r['n_events'] / r['free_min'] for r in results], 0.5, color=COLORS['check assembly'])
@@ -468,7 +565,7 @@ def plot_summary(results, save_path):
                transform=ax[1].get_yaxis_transform(), clip_on=False)
     for a in ax:
         a.spines[['top', 'right']].set_visible(False)
-    f.suptitle(f'{len(results)} sessions, assemblies from checks, window {ASSEMBLY_WINDOW} s, '
+    f.suptitle(f'{len(results)} sessions, {METHOD.upper()} assemblies from checks, window {ASSEMBLY_WINDOW} s, '
                f'{ASSEMBLY_BIN_FRAMES * 20} ms bins, R over {R_SMOOTH_FRAMES * 20} ms', fontsize=10, y=1.0)
     f.savefig(save_path, dpi=300, bbox_inches='tight'); print(f'saved {os.path.abspath(save_path)}')
     plt.show()
@@ -495,7 +592,7 @@ if __name__ == '__main__':
             plot_session(res, f'{SAVE_DIR}{bird}_{session_id}_assemblies.png')
 
     if results:
-        tag = f'win{int(ASSEMBLY_WINDOW[0] * 1000)}to{int(ASSEMBLY_WINDOW[1] * 1000)}ms_bin{ASSEMBLY_BIN_FRAMES}_R{R_SMOOTH_FRAMES}_{NULL_METHOD}'
+        tag = f'{METHOD}_win{int(ASSEMBLY_WINDOW[0] * 1000)}to{int(ASSEMBLY_WINDOW[1] * 1000)}ms_bin{ASSEMBLY_BIN_FRAMES}_R{R_SMOOTH_FRAMES}_{NULL_METHOD}'
         plot_summary(results, f'{SAVE_DIR}assembly_summary_{tag}.png')
         np.save(f'{SAVE_DIR}assembly_results_{tag}.npy',
                 {f"{r['bird']}_{r['session_id']}": {k: v for k, v in r.items() if k not in ('free_R', 'free_R_visit', 'free_R_shuf')}

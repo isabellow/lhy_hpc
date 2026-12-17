@@ -183,7 +183,7 @@ WF_CLUSTER_SETTINGS = dict(
         ('lobe_log_ratio', False),   # asymmetry without the pile-up at +-1
     ],
     polarities=(-1, 0, 1),
-    n_clusters=7,                 # read the BIC curve first, then fix it
+    n_clusters=8,                 # read the BIC curve first, then fix it
     max_k=9,
     min_posterior=0.7,
     outlier_pct=1.0,
@@ -1155,7 +1155,7 @@ def build_or_update_session_data(new_bird_ids=None, exclude_bird_ids=None,
 
 if __name__ == "__main__":
     # Example: add a couple of new birds to an existing (or new) struct
-    build_or_update_session_data(new_bird_ids=['CHC13'],
+    build_or_update_session_data(new_bird_ids=None,
                                     exclude_bird_ids=None, 
                                     overwrite=False)
 

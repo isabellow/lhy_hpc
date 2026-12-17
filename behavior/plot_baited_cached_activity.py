@@ -55,10 +55,10 @@ data_file = f"{root_dir}good_session_data.npy"
 session_info_file = f"{root_dir}good_sessions.xlsx"
 
 ''' Data params '''
-bird = 'CHC13'  # update as needed
+bird = 'ROS153'  # update as needed
 data_dict = np.load(data_file, allow_pickle=True).item()
-session_list = data_dict[bird]['all_sessions']
-# session_list = ['261125']
+# session_list = data_dict[bird]['all_sessions']
+session_list = ['261214']
 fps = 50  # Hz
 dt = 1 / fps
 
@@ -124,17 +124,17 @@ for session_id in session_list:
 
 ''' Plotting params '''
 # tuning-curve windows (seconds) relative to event onset / offset
-fr_on_start, fr_on_end, timepoints_on = window_frames(-0.5, 0.5, dt)
-fr_off_start, fr_off_end, timepoints_off = window_frames(-0.5, 0.5, dt)
+fr_on_start, fr_on_end, timepoints_on = window_frames(-0.5, 0.9, dt)
+fr_off_start, fr_off_end, timepoints_off = window_frames(-0.5, 0.9, dt)
 
 # raster window centered on event onset
-event_window = 1                                    # seconds, total
+event_window = 2                                    # seconds, total
 fr_halfwidth_raster = int((event_window / 2) / dt)   # frames each side
 raster_t_pts = np.arange(-fr_halfwidth_raster, fr_halfwidth_raster+1) * dt
 
 # Gaussian smoothing for the tuning curves, in frames
 # 1 frame = 20 ms at 50 fps; set 0 for no smoothing at all
-sigma_frames = 0 # fps // 50
+sigma_frames = 1 # fps // 50
 
 # style — checks green, retrievals purple; grey = baited
 # keyed by status code so a missing group can never shift the colours

@@ -73,7 +73,7 @@ thresh_t_window = 60.0
 amp_min_spikes = 1
 
 ''' PSTH windows (s) '''
-windows = {'saccade': (-0.4, 0.4), 'event': (-0.4, 0.4)}
+windows = {'saccade': (-0.6, 0.6), 'event': (-0.6, 0.6)}
 sigma_frames = 1
 
 ''' Normalization '''
@@ -81,7 +81,7 @@ norm_method = 'pop_normalize'  # 'pop_normalize' (SD from baseline) | None (Hz)
 pop_norm_kw = dict(std_reg=1e-2, baseline_window=30)
 
 ''' Sorting '''
-sort_panel = 'event'         # 'saccade' | 'event': whose peak time sets the order
+sort_panel = 'saccade'         # 'saccade' | 'event': whose peak time sets the order
 cv_sort = True                 # sort on odd events, plot even events
 group_by_cluster = True       # True: blocks of GMM cluster ('wf_cluster' from
                                # build_data_dict.cluster_cells), peak order within
@@ -101,8 +101,16 @@ cluster_bar_lw = 2
 cluster_bar_gap = 0.004            # axes fraction trimmed from each end of a bar
 cluster_bar_pad = 3                # points between tick labels, bars and axis label
 # cluster colors, as in plot_feature_grid (CLUSTER_COLORS / CODE_STYLE)
-CLUSTER_COLORS = ['xkcd:saffron', 'xkcd:cobalt blue', 'xkcd:grass green', 'xkcd:scarlet',
-                  'xkcd:purple', 'xkcd:teal', 'xkcd:magenta', 'xkcd:mustard', 'xkcd:sky blue']
+CLUSTER_COLORS = np.asarray(
+                        [[245, 180, 59], # yellow - non-somatic, positive polarity
+                         [232, 94, 27], # orange - symmetric/slightly positive
+                         [210, 209, 226], # light purple - non-somatic, narrow triphasic
+                         [57, 118, 187], # blue - narrower classic (large post-peak)
+                         [25, 141, 86], # green - symmetric/slightly negative (large pre-peak)
+                         [165, 107, 153], # purple - wide classic, higher rate 
+                         [151, 205, 239], # light blue - diffuse, minimal spread likely non-somatic
+                         [217, 7, 13] # red - wide classic, lower rate
+                        ])/255
 CODE_COLORS = {-1: 'xkcd:light gray', -2: 'xkcd:saffron', -3: 'xkcd:dark gray',
                -5: 'k', -6: 'xkcd:light brown'}
 

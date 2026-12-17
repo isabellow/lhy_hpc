@@ -99,7 +99,7 @@ MIN_FREE_S = 10                   # drop bins with less non-eating time than thi
 COLS = ['time', 'satiety', 'speed', 'amplitude']    # columns of the design matrix
 ALPHA = 0.01                      # small ridge penalty, keeps the fit stable when
                                   # time and satiety are correlated
-MAX_TIME_SAT_CORR = 0.95          # skip sessions where time and satiety are more correlated
+MAX_TIME_SAT_CORR = 0.98          # skip sessions where time and satiety are more correlated
 MIN_BINS = 40                     # skip sessions with fewer usable bins
 MIN_CELLS = 5
 P_SAT = 0.05                      # pseudo-session null; only reachable with >= 19 other sessions
@@ -117,8 +117,8 @@ N_PCS = 3
 
 # cell selection: putative somatic LHy cells, as remote_activation_mua
 LHY_ONLY = True
-KEEP_CLUSTERS = [-1, 0, 2, 3, 4, 5]
-MIN_WIDTH_MS = 0.1
+KEEP_CLUSTERS = [-1, 1, 3, 4, 5, 6]
+MIN_WIDTH_MS = 0
 MIN_ABS_ASYMMETRY = None
 CELL_FILTERS = dict(use_stim_filter=False, fr_thresh=1.0, cell_type='all')
 

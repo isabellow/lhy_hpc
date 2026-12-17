@@ -31,7 +31,7 @@ FEATURES = [
     ('max_rate', 'max rate (Hz)', True),          
     # ('inv_median_isi_hz', '1 / median ISI (Hz)', True),
     ('cv2', 'CV2', False),
-    ('burst_index', 'burst index', False),
+    # ('burst_index', 'burst index', False),
     # ('acg_tau_rise_ms', 'ACG tau rise (ms)', True),
     ('width_ms', 'width (ms)', False),
     # ('half_width_ms', 'half-width (ms)', False),
@@ -47,13 +47,14 @@ PANEL_IN = 1.45                  # inches per panel
 # CLUSTER_COLORS = ['xkcd:saffron', 'xkcd:purple', 'xkcd:cobalt blue', 'xkcd:grass green', 'xkcd:teal',
 #                   'xkcd:scarlet', 'xkcd:magenta', 'xkcd:mustard', 'xkcd:sky blue']
 CLUSTER_COLORS = np.asarray(
-                        [[246, 185, 61], # yellow - non-somatic, positive polarity
-                         [230, 83, 24], # orange - symmetric/slightly positive
-                         [200, 185, 209], # light purple - non-somatic, narrow triphasic
-                         [55, 116, 186], # blue - narrower classic (large post-peak)
-                         [5, 138, 83], # green - symmetric/slightly negative (large pre-peak)
-                         [165, 107, 153], # purple - diffuse/between clusters
-                         [217, 7, 13] # red - wide classic
+                        [[245, 180, 59], # yellow - non-somatic, positive polarity
+                         [232, 94, 27], # orange - symmetric/slightly positive
+                         [210, 209, 226], # light purple - non-somatic, narrow triphasic
+                         [57, 118, 187], # blue - narrower classic (large post-peak)
+                         [25, 141, 86], # green - symmetric/slightly negative (large pre-peak)
+                         [165, 107, 153], # purple - wide classic, higher rate 
+                         [151, 205, 239], # light blue - diffuse, minimal spread likely non-somatic
+                         [217, 7, 13] # red - wide classic, lower rate
                         ])/255
 CODE_STYLE = {   # code: (legend label, color), drawn under the clusters
     -1: ('unclassified', 'xkcd:light gray'),

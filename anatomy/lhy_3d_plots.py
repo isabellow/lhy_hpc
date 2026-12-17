@@ -260,7 +260,7 @@ def plot_tracks_and_lhy(rois_by_bird, colors=None, combine='mean_shape',
                         lhy_colors=None, lhy_alpha=0.25,
                         ap_ref='lambda', shared_direction=False, grid_um=25.0,
                         dv_range=None, true_aspect=True, azim=-50, elev=20,
-                        show=True):
+                        inferred_tracks=None, show=True):
     '''
     Probe tracks (entry -> tip) for every bird/shank, with the average LHy as a
     semi-transparent ellipsoid (one per hemisphere with hemisphere='signed').
@@ -275,6 +275,9 @@ def plot_tracks_and_lhy(rois_by_bird, colors=None, combine='mean_shape',
         dorsal part of the tracks; None = everything
     true_aspect : same um-per-inch on every axis (a full-depth view is tall and
         narrow); False stretches ML/AP to a roughly cubic box
+    inferred_tracks : optional dict bird -> {label: (2, 3) [ML, AP, DV] array
+        (entry, tip)} for shanks with no histology of their own (e.g. from
+        lhy_boundaries.load_probe_track); drawn dotted
 
     Returns fig, ax, avg where avg maps side -> averaged ellipsoid (center,
     axes, rotation, cov, n_birds, center_sd): {'implant', 'contra'} for
@@ -315,6 +318,20 @@ def plot_tracks_and_lhy(rois_by_bird, colors=None, combine='mean_shape',
         rois_by_bird, ap_ref=ap_ref, shared_direction=shared_direction,
         mirror=(hemisphere == 'mirror'))
 
+    # inferred shanks, mirrored by the same rule as collect_tracks
+    is_inferred = [False] * len(labels)
+    for bird, tracks in (inferred_tracks or {}).items():
+        for label, loc in tracks.items():
+            loc = np.array(loc, float)
+            flip = bool(hemisphere == 'mirror' and loc[1, 0] < 0)
+            if flip:
+                loc[:, 0] *= -1
+            labels.append(label)
+            track_birds.append(bird)
+            locs.append(loc)
+            mirrored.append(flip)
+            is_inferred.append(True)
+
     fig = plt.figure(figsize=(16, 8))
     ax = plt.axes([0, 0, .6, 1.2], projection='3d')
     extent = [np.zeros(0)] * 3
@@ -341,12 +358,13 @@ def plot_tracks_and_lhy(rois_by_bird, colors=None, combine='mean_shape',
                 ax.scatter(*m['center'], color=colors[bird], marker='o', s=25,
                            edgecolor='k', lw=0.5, depthshade=False)
 
-    # probe tracks (dashed if reflected)
+    # probe tracks (dashed if reflected, dotted if inferred)
     labelled = set()
-    for label, bird, loc, flip in zip(labels, track_birds, locs, mirrored):
+    for label, bird, loc, flip, inferred in zip(labels, track_birds, locs,
+                                                mirrored, is_inferred):
         seg = _clip_track(loc, dv_range)
         ax.plot(seg[:, 0], seg[:, 1], seg[:, 2], c=colors[bird], lw=2,
-                ls='--' if flip else '-',
+                ls=':' if inferred else ('--' if flip else '-'),
                 label=None if bird in labelled else bird)
         # ax.scatter(*loc[1], color=colors[bird], marker='v', s=20, depthshade=False)
         labelled.add(bird)
@@ -354,6 +372,8 @@ def plot_tracks_and_lhy(rois_by_bird, colors=None, combine='mean_shape',
             ax.text(*seg[0], label,
                     size='x-small', weight='semibold', ha='left', va='bottom')
         extent = [np.concatenate([e, seg[:, i]]) for i, e in enumerate(extent)]
+    if any(is_inferred):
+        ax.plot([], [], c='xkcd:grey', lw=2, ls=':', label='inferred (no histology)')
 
     if hemisphere == 'signed' and len(extent[0]):
         ax.plot([0, 0], [np.min(extent[1]), np.max(extent[1])],

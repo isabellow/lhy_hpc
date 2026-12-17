@@ -140,15 +140,6 @@ EVENT_SPEC = OrderedDict([
                                label='retrieve (unscored)', optional=True)),
     ('check_unscored',    dict(key=None, color=to_hex('xkcd:grey'),
                                label='check (unscored)', optional=True)),
-    # detected MUA events (remote activation), passed in via launch(mua_events=);
-    # drawn thinner and above the midline so they can be compared with the
-    # assembly events drawn below it
-    ('mua',               dict(key='m', color=to_hex('xkcd:scarlet'),
-                               label='MUA event', optional=True, y=0.75, width=4)),
-    # check-assembly reactivation events (check_assembly_reactivation.py),
-    # passed in via launch(assembly_events=)
-    ('assembly',          dict(key='a', color=to_hex('xkcd:hot pink'),
-                               label='assembly event', optional=True, y=0.25, width=4)),
 ])
 
 # left-axis width, shared by the ethogram and the heatmap so they line up
@@ -158,8 +149,35 @@ AXIS_WIDTH = 96
 BOTTOM_AXIS_HEIGHT = 50
 
 # cell-type bar colors: clusters 0, 1, ... then the negative wf_cluster codes
-CLUSTER_COLORS = ['xkcd:saffron', 'xkcd:cobalt blue', 'xkcd:purple', 'xkcd:grass green', 'xkcd:scarlet',
-                  'xkcd:teal', 'xkcd:magenta', 'xkcd:mustard', 'xkcd:sky blue']
+class HLabelAxis(pg.AxisItem):
+    """A left axis whose label is drawn horizontally (row names like 'behavior')."""
+    def resizeEvent(self, ev=None):
+        super(HLabelAxis, self).resizeEvent(ev)
+        if self.label is None:
+            return
+        self.label.setRotation(0)
+        br = self.label.boundingRect()
+        self.label.setPos(2, (self.height() - br.height()) / 2.0)
+
+
+def plt_tab10():
+    ''' matplotlib's tab10 palette as RGB tuples (assembly colors) '''
+    import matplotlib.pyplot as plt
+    return [plt.get_cmap('tab10')(k)[:3] for k in range(10)]
+
+
+# CLUSTER_COLORS = ['xkcd:saffron', 'xkcd:cobalt blue', 'xkcd:purple', 'xkcd:grass green', 'xkcd:scarlet',
+#                   'xkcd:teal', 'xkcd:magenta', 'xkcd:mustard', 'xkcd:sky blue']
+CLUSTER_COLORS = np.asarray(
+                        [[245, 180, 59], # yellow - non-somatic, positive polarity
+                         [232, 94, 27], # orange - symmetric/slightly positive
+                         [210, 209, 226], # light purple - non-somatic, narrow triphasic
+                         [57, 118, 187], # blue - narrower classic (large post-peak)
+                         [25, 141, 86], # green - symmetric/slightly negative (large pre-peak)
+                         [165, 107, 153], # purple - wide classic, higher rate 
+                         [151, 205, 239], # light blue - diffuse, minimal spread likely non-somatic
+                         [217, 7, 13] # red - wide classic, lower rate
+                        ])/255
 CODE_STYLE = {   # code: (legend label, color), drawn under the clusters
     -1: ('unclassified', 'xkcd:light gray'),
     -2: ('positive', 'xkcd:saffron'),
@@ -348,8 +366,7 @@ def load_events(data_dir, n_frames, repo_root=None, refined=False,
 
     out = OrderedDict()
     for name in EVENT_SPEC:
-        # keys the behavior loader does not produce (e.g. 'mua', supplied via
-        # launch(mua_events=)) start empty
+        # keys the behavior loader does not produce start empty
         on, off = split.get(name, (np.zeros(0), np.zeros(0)))
         out[name] = _clean_event(on, off, n_frames)
     return out
@@ -639,23 +656,25 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
                  fps, cell_type=None, spike_t_window=250, norm_across_cells=True,
                  playback_speed=1.0, video_downsample=1, title=None,
                  spike_times=None, n_frames=None, display_mode='raster',
-                 rates_fn=None, mua_trace=None, mua_thresh=None, mua_free=None,
-                 assembly_trace=None, cell_type_colors=None):
+                 rates_fn=None, cell_type_colors=None,
+                 assembly_R=None, assembly_thresh=None, assembly_free=None,
+                 assembly_events=None, assembly_colors=None):
         super(SpikeVideoGUI, self).__init__()
 
         # colors for non-negative cell_type codes in the side bar; None = CLUSTER_COLORS
         self.cell_type_colors = cell_type_colors
 
-        # check-assembly reactivation strength (z-scored), drawn with the MUA trace
-        self.assembly_trace = (None if assembly_trace is None
-                               else np.asarray(assembly_trace, dtype=float).ravel())
-
-        # z-scored summed activity used for MUA detection (per frame), or None
-        self.mua_trace = (None if mua_trace is None
-                          else np.asarray(mua_trace, dtype=float).ravel())
-        self.mua_thresh = mua_thresh
-        # frames eligible for detection (the padded free mask), or None
-        self.mua_free = None if mua_free is None else np.asarray(mua_free, dtype=bool).ravel()
+        # check-assembly reactivation (check_assembly_reactivation.py):
+        #   assembly_R      (n_assemblies, n_frames) reactivation strength R(t)
+        #   assembly_thresh event threshold on R, one value for the session
+        #   assembly_free   frames eligible for events (padded free mask)
+        #   assembly_events list over assemblies of (onsets, offsets) in frames
+        self.assembly_R = None if assembly_R is None else np.atleast_2d(np.asarray(assembly_R, float))
+        self.assembly_thresh = assembly_thresh
+        self.assembly_free = None if assembly_free is None else np.asarray(assembly_free, bool).ravel()
+        self.assembly_events = ([(np.asarray(a).astype(int), np.asarray(b).astype(int))
+                                 for a, b in assembly_events] if assembly_events else [])
+        self.assembly_colors = [to_hex(c) for c in (assembly_colors or plt_tab10())]
 
         self.video = VideoReader(video_path, downsample=video_downsample)
         self.rates = rates
@@ -745,64 +764,82 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
         # one shared ethogram row: events never overlap in time, so color
         # alone identifies them and the heatmap gets the rest of the height
         col = 0 if self.cell_type is None else 1   # col 0 holds the cell-type bar
-        self.eth_plot = self.bottom.addPlot(row=0, col=col)
+        self.eth_plot = self.bottom.addPlot(row=0, col=col, axisItems={'left': HLabelAxis('left')})
         self.eth_plot.setMouseEnabled(False, False)
         self.eth_plot.setMenuEnabled(False)
         self.eth_plot.hideAxis('bottom')
         self.eth_plot.setYRange(0, 1, padding=0)
         self.eth_items = OrderedDict()
-        self.eth_y = {}
         for name, spec in EVENT_SPEC.items():
-            item = pg.PlotCurveItem(pen=pg.mkPen(spec['color'], width=spec.get('width', 8)),
-                                    connect='pairs')
+            item = pg.PlotCurveItem(pen=pg.mkPen(spec['color'], width=8), connect='pairs')
             self.eth_plot.addItem(item)
             self.eth_items[name] = item
-            self.eth_y[name] = spec.get('y', 0.5)
         self.eth_plot.getAxis('left').setTicks([[]])     # keep the width, drop
         self.eth_plot.getAxis('left').setWidth(AXIS_WIDTH)   # the labels
+        self.eth_plot.setLabel('left', 'behavior')
         self.eth_plot.addItem(pg.InfiniteLine(
             pos=0.0, angle=90, pen=pg.mkPen((220, 20, 20), width=3)))
-        # a taller ethogram row when the thin, offset detection marks are present
-        has_marks = any(self.events[n][0].size for n in ('mua', 'assembly') if n in self.events)
-        self.bottom.ci.layout.setRowFixedHeight(0, 16 if has_marks else 9)
+        self.bottom.ci.layout.setRowFixedHeight(0, 12)
 
-        # MUA detection trace: smoothed, summed activity in SD units, with the
-        # detection threshold, so near-misses can be judged against the raster
-        self.mua_plot = None
+        # assembly events: one sub-row per assembly, colored by assembly
+        self.asm_plot = None
+        self.r_plot = None
         hm_row = 1
-        if self.mua_trace is not None:
-            hm_row = 2
-            self.mua_plot = self.bottom.addPlot(row=1, col=col)
-            self.mua_plot.setMouseEnabled(False, False)
-            self.mua_plot.setMenuEnabled(False)
-            self.mua_plot.hideButtons()
-            self.mua_plot.hideAxis('bottom')
-            self.mua_plot.setLabel('left', 'SD')
-            ax = self.mua_plot.getAxis('left')
-            ax.setWidth(AXIS_WIDTH)
-            ax.setTicks([[(v, str(v)) for v in (-2, 0, 2, 4)]])
-            top = max(6.0, (self.mua_thresh or 0) + 2.0)
-            self.mua_plot.setYRange(-3.0, top, padding=0)
-            self.mua_plot.addItem(pg.InfiniteLine(
-                pos=0.0, angle=0, pen=pg.mkPen((180, 180, 180), width=1)))
-            if self.mua_thresh is not None:
-                self.mua_plot.addItem(pg.InfiniteLine(
-                    pos=float(self.mua_thresh), angle=0,
-                    pen=pg.mkPen((220, 20, 20), width=1.5, style=_qt('DashLine'))))
-            self.mua_ylim = (-3.0, top)
-            # busy frames (not eligible for detection) shaded behind the trace
-            self.mua_busy_fill = pg.PlotCurveItem(pen=None, brush=(0, 0, 0, 28),
-                                                  fillLevel=self.mua_ylim[0])
-            self.mua_plot.addItem(self.mua_busy_fill)
-            self.assembly_curve = None
-            if self.assembly_trace is not None:
-                self.assembly_curve = pg.PlotCurveItem(pen=pg.mkPen(to_hex('xkcd:hot pink'), width=1))
-                self.mua_plot.addItem(self.assembly_curve)
-            self.mua_curve = pg.PlotCurveItem(pen=pg.mkPen('k', width=1.2))
-            self.mua_plot.addItem(self.mua_curve)
-            self.mua_plot.addItem(pg.InfiniteLine(
+        n_asm = len(self.assembly_events)
+        if n_asm:
+            self.asm_plot = self.bottom.addPlot(row=1, col=col, axisItems={'left': HLabelAxis('left')})
+            self.asm_plot.setMouseEnabled(False, False)
+            self.asm_plot.setMenuEnabled(False)
+            self.asm_plot.hideButtons()
+            self.asm_plot.hideAxis('bottom')
+            self.asm_plot.setYRange(0, n_asm, padding=0)
+            self.asm_plot.getAxis('left').setTicks([[]])
+            self.asm_plot.getAxis('left').setWidth(AXIS_WIDTH)
+            self.asm_plot.setLabel('left', 'assemblies')
+            self.asm_items = []
+            for k in range(n_asm):
+                item = pg.PlotCurveItem(pen=pg.mkPen(self.assembly_colors[k % len(self.assembly_colors)],
+                                                     width=5), connect='pairs')
+                self.asm_plot.addItem(item)
+                self.asm_items.append(item)
+            self.asm_plot.addItem(pg.InfiniteLine(
                 pos=0.0, angle=90, pen=pg.mkPen((220, 20, 20), width=3)))
-            self.bottom.ci.layout.setRowFixedHeight(1, 80)
+            self.bottom.ci.layout.setRowFixedHeight(1, max(12, 7 * n_asm))
+            hm_row = 2
+
+        # reactivation strength: each assembly's R(t) in its color with its own
+        # event threshold dashed, busy (ineligible) frames shaded
+        if self.assembly_R is not None:
+            self.r_plot = self.bottom.addPlot(row=hm_row, col=col)
+            hm_row += 1
+            self.r_plot.setMouseEnabled(False, False)
+            self.r_plot.setMenuEnabled(False)
+            self.r_plot.hideButtons()
+            self.r_plot.hideAxis('bottom')
+            self.r_plot.setLabel('left', 'R')
+            self.r_plot.getAxis('left').setWidth(AXIS_WIDTH)
+            n_a = self.assembly_R.shape[0]
+            thresh = (np.broadcast_to(np.asarray(self.assembly_thresh, float), (n_a,))
+                      if self.assembly_thresh is not None else np.zeros(n_a))
+            lo = float(np.percentile(self.assembly_R, 0.1))
+            hi = max(float(np.percentile(self.assembly_R.max(axis=0), 99.9)), 2 * float(thresh.max()))
+            self.r_ylim = (min(lo, -float(thresh.max())), hi)
+            self.r_plot.setYRange(*self.r_ylim, padding=0)
+            self.r_busy_fill = pg.PlotCurveItem(pen=None, brush=(0, 0, 0, 28), fillLevel=self.r_ylim[0])
+            self.r_plot.addItem(self.r_busy_fill)
+            self.r_plot.addItem(pg.InfiniteLine(pos=0.0, angle=0, pen=pg.mkPen((180, 180, 180), width=1)))
+            self.r_curves = []
+            for k in range(n_a):
+                color = self.assembly_colors[k % len(self.assembly_colors)]
+                if self.assembly_thresh is not None:      # per-assembly event threshold
+                    self.r_plot.addItem(pg.InfiniteLine(
+                        pos=float(thresh[k]), angle=0, pen=pg.mkPen(color, width=1, style=_qt('DashLine'))))
+                c = pg.PlotCurveItem(pen=pg.mkPen(color, width=2.4))
+                self.r_plot.addItem(c)
+                self.r_curves.append(c)
+            self.r_plot.addItem(pg.InfiniteLine(
+                pos=0.0, angle=90, pen=pg.mkPen((220, 20, 20), width=3)))
+            self.bottom.ci.layout.setRowFixedHeight(hm_row - 1, 90)
 
         self.hm_plot = self.bottom.addPlot(row=hm_row, col=col)
         self.hm_plot.setMouseEnabled(False, False)
@@ -813,8 +850,9 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
         self.hm_plot.getAxis('left').setWidth(AXIS_WIDTH)
         self.hm_plot.getAxis('bottom').setHeight(BOTTOM_AXIS_HEIGHT)
         self.eth_plot.setXLink(self.hm_plot)
-        if self.mua_plot is not None:
-            self.mua_plot.setXLink(self.hm_plot)
+        for p_ in (self.asm_plot, self.r_plot):
+            if p_ is not None:
+                p_.setXLink(self.hm_plot)
 
         self.hm_img = pg.ImageItem(axisOrder='row-major')
         ramp = np.linspace(255, 0, 256).astype(np.uint8)   # white min, black max
@@ -937,22 +975,39 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
             win = pad
         return np.ascontiguousarray(win, dtype=np.float32), levels
 
-    def _update_mua_trace(self, center):
-        if self.mua_plot is None:
-            return
+    def _update_assemblies(self, center):
         lo = max(center - self.window, 0)
-        hi = min(center + self.window + 1, self.mua_trace.size)
+        hi = min(center + self.window + 1, self.n_frames)
         x = (np.arange(lo, hi) - center) * self.dt
-        self.mua_curve.setData(x, self.mua_trace[lo:hi])
-        if self.assembly_curve is not None:
-            self.assembly_curve.setData(x, self.assembly_trace[lo:hi])
-        if self.mua_free is not None:
-            busy = ~self.mua_free[lo:hi]
-            y = np.where(busy, self.mua_ylim[1], self.mua_ylim[0]).astype(float)
-            self.mua_busy_fill.setData(x, y, stepMode=False)
+        if self.r_plot is not None:
+            R = self.assembly_R[:, lo:hi]
+            for k, c in enumerate(self.r_curves):
+                c.setData(x, R[k])
+            if self.assembly_free is not None:
+                busy = ~self.assembly_free[lo:hi]
+                y = np.where(busy, self.r_ylim[1], self.r_ylim[0]).astype(float)
+                self.r_busy_fill.setData(x, y, stepMode=False)
+        if self.asm_plot is not None:
+            half = (self.window + 0.5) * self.dt
+            for k, (onsets, offsets) in enumerate(self.assembly_events):
+                item = self.asm_items[k]
+                if onsets.size == 0:
+                    item.setData([], [])
+                    continue
+                i0 = np.searchsorted(offsets, center - self.window, side='left')
+                i1 = np.searchsorted(onsets, center + self.window, side='right')
+                if i1 <= i0:
+                    item.setData([], [])
+                    continue
+                x0 = np.clip((onsets[i0:i1] - center) * self.dt, -half, half)
+                x1 = np.clip((offsets[i0:i1] - center) * self.dt, -half, half)
+                x1 = np.maximum(x1, x0 + 1.5 * self.dt)
+                xs = np.empty(2 * x0.size)
+                xs[0::2], xs[1::2] = x0, x1
+                item.setData(xs, np.full(2 * x0.size, k + 0.5), connect='pairs')
 
     def _update_ethogram(self, center):
-        self._update_mua_trace(center)
+        self._update_assemblies(center)
         lo, hi = center - self.window, center + self.window
         half = (self.window + 0.5) * self.dt
         for name, item in self.eth_items.items():
@@ -970,7 +1025,7 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
             x1 = np.maximum(x1, x0 + 1.5 * self.dt)   # keep 1-frame events visible
             xs = np.empty(2 * x0.size)
             xs[0::2], xs[1::2] = x0, x1
-            item.setData(xs, np.full(2 * x0.size, self.eth_y[name]), connect='pairs')
+            item.setData(xs, np.full(2 * x0.size, 0.5), connect='pairs')
 
     def set_frame(self, idx):
         self.frame = int(np.clip(idx, 0, self.n_frames - 1))
@@ -1150,6 +1205,25 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
                 return
         self.set_frame(int(onsets[i]))
 
+    def jump_to_assembly_event(self, forward=True):
+        onsets = np.sort(np.concatenate([a for a, b in self.assembly_events])) if self.assembly_events else np.zeros(0, int)
+        if onsets.size == 0:
+            self.status.setText('no assembly events loaded')
+            return
+        if self.playing:
+            self.toggle_play()
+        if forward:
+            i = np.searchsorted(onsets, self.frame + 1, side='left')
+            if i >= onsets.size:
+                self.status.setText('last assembly event reached')
+                return
+        else:
+            i = np.searchsorted(onsets, self.frame, side='left') - 1
+            if i < 0:
+                self.status.setText('first assembly event reached')
+                return
+        self.set_frame(int(onsets[i]))
+
     # --------------------------------------------------------- video view ---
 
     def zoom(self, factor):
@@ -1223,6 +1297,8 @@ class SpikeVideoGUI(QtWidgets.QMainWindow):
             self.set_speed(self.speed * 1.5)
         elif low == 'q':
             self.close()
+        elif low == 'a':
+            self.jump_to_assembly_event(forward=not shift)
         elif low and low in [s['key'] for s in EVENT_SPEC.values()
                              if s['key']]:
             name = next(n for n, s in EVENT_SPEC.items() if s['key'] == low)
@@ -1281,37 +1357,25 @@ def launch(vid_dir, data_dir, cam_id,
            events=None,
            cluster_ids=None,
            clip_pct=99.5,
-           mua_events=None,
-           mua_trace=None,
-           mua_thresh=None,
-           mua_free=None,
+           cell_type_colors=None,
+           assembly_R=None,
+           assembly_thresh=None,
+           assembly_free=None,
            assembly_events=None,
-           assembly_trace=None,
-           cell_type_colors=None):
+           assembly_colors=None):
     """Build the session and open the viewer.  See run_spike_video_gui.py.
 
-    mua_events : (onsets, offsets) in video frames, or None
-        detected MUA events, drawn in the ethogram row as 'MUA event' and
-        reachable with the 'm' key.  Computed in run_spike_video_gui.py with
-        the same code as the remote-activation analyses.
-    mua_trace : array (n_frames,), or None
-        the z-scored summed activity the detector thresholds; drawn in its own
-        row between the ethogram and the raster, with mua_thresh as a dashed
-        red line.
-    assembly_events : (onsets, offsets) in video frames, or None
-        check-assembly reactivation events from check_assembly_reactivation.py,
-        drawn thin and pink under the MUA marks; 'a' key jumps between them.
-    assembly_trace : array (n_frames,), or None
-        z-scored assembly reactivation strength R(t), drawn in pink in the
-        trace row with the MUA trace.
     cell_type_colors : list of colors, or None
         palette for the cell_type side bar (code k -> cell_type_colors[k]);
-        None uses CLUSTER_COLORS. run_spike_video_gui passes tab10 when
-        grouping by assembly so the bar matches the assembly figures.
-    mua_free : bool array (n_frames,), or None
-        frames eligible for MUA detection; the others are shaded grey in the
-        trace row, so a threshold crossing without a mark can be checked
-        against the busy mask that rejected it.
+        None uses CLUSTER_COLORS.
+    assembly_R, assembly_thresh, assembly_free, assembly_events, assembly_colors
+        check-assembly reactivation from check_assembly_reactivation.py: R(t)
+        per assembly (n_assemblies, n_frames), the event threshold on R (one
+        value, or one per assembly), the padded free mask, one (onsets,
+        offsets) pair per assembly (the actual above-threshold extents),
+        and a color per assembly. Drawn as an 'assemblies' row under the
+        behavior row (one sub-row per assembly) and an R(t) row under that;
+        'a' / shift-'a' jump to the next / previous assembly event.
     """
     add_repo_to_path(repo_root)
 
@@ -1344,12 +1408,6 @@ def launch(vid_dir, data_dir, cam_id,
         if unknown:
             warnings.warn('events= keys %s are not drawn -- use the EVENT_SPEC '
                           'names: %s' % (unknown, ', '.join(EVENT_SPEC)))
-    if mua_events is not None:
-        events = dict(events)
-        events['mua'] = tuple(np.asarray(a) for a in mua_events)
-    if assembly_events is not None:
-        events = dict(events)
-        events['assembly'] = tuple(np.asarray(a) for a in assembly_events)
     events = OrderedDict(
         (name, _clean_event(events.get(name, (np.zeros(0), np.zeros(0)))[0],
                             events.get(name, (np.zeros(0), np.zeros(0)))[1],
@@ -1425,8 +1483,10 @@ def launch(vid_dir, data_dir, cam_id,
                         video_downsample=video_downsample,
                         spike_times=spike_times, n_frames=n_frames,
                         display_mode=display_mode, rates_fn=make_rates,
-                        mua_trace=mua_trace, mua_thresh=mua_thresh, mua_free=mua_free,
-                        assembly_trace=assembly_trace, cell_type_colors=cell_type_colors,
+                        cell_type_colors=cell_type_colors,
+                        assembly_R=assembly_R, assembly_thresh=assembly_thresh,
+                        assembly_free=assembly_free, assembly_events=assembly_events,
+                        assembly_colors=assembly_colors,
                         title='%s  |  %s' % (os.path.basename(
                             os.path.dirname(os.path.join(data_dir, ''))), cam_id))
     gui.show()

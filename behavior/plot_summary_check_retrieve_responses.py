@@ -135,7 +135,7 @@ pop_norm_kw = dict(std_reg=1e-2, baseline_window=30)   # pop_normalize defaults,
 # 'labels'     user labels (cell_labels), then label_secondary_sort within label
 # 'response'   mean rate in response_sort['window'] (optionally a difference)
 # 'none'       pooling order
-sort_by = 'peak'
+sort_by = 'labels'
 
 # depth: order of the (bird, shank) blocks, and of cells within each block
 shank_order = 'ap'                 # 'ap' = by mean shank AP across all birds,
@@ -175,7 +175,7 @@ peak_sort = dict(
 #     that passes CELL_FILTERS, before any missing-event exclusion)
 # e.g. sort_by = 'labels', cell_labels = 'wf_cluster', label_secondary_sort = 'peak'
 # sorts by peak (peak_sort) within each GMM cluster
-cell_labels = None
+cell_labels = 'wf_cluster'
 label_order = None                 # None = sorted, or a list giving block order
 label_secondary_sort = 'peak'      # 'depth' | 'rastermap' | 'peak' | 'response' | None
 
@@ -229,14 +229,22 @@ cluster_bar_lw = 2
 cluster_bar_gap = 0.004            # axes fraction trimmed from each end of a bar
 cluster_bar_pad = 3                # points between tick labels, bars and axis label
 # cluster colors, as in plot_feature_grid (CLUSTER_COLORS / CODE_STYLE)
-CLUSTER_COLORS = ['xkcd:saffron', 'xkcd:cobalt blue', 'xkcd:grass green', 'xkcd:scarlet',
-                  'xkcd:purple', 'xkcd:teal', 'xkcd:magenta', 'xkcd:mustard', 'xkcd:sky blue']
+CLUSTER_COLORS = np.asarray(
+                        [[245, 180, 59], # yellow - non-somatic, positive polarity
+                         [232, 94, 27], # orange - symmetric/slightly positive
+                         [210, 209, 226], # light purple - non-somatic, narrow triphasic
+                         [57, 118, 187], # blue - narrower classic (large post-peak)
+                         [25, 141, 86], # green - symmetric/slightly negative (large pre-peak)
+                         [165, 107, 153], # purple - wide classic, higher rate 
+                         [151, 205, 239], # light blue - diffuse, minimal spread likely non-somatic
+                         [217, 7, 13] # red - wide classic, lower rate
+                        ])/255
 CODE_COLORS = {-1: 'xkcd:light gray', -2: 'xkcd:saffron', -3: 'xkcd:dark gray',
                -5: 'k', -6: 'xkcd:light brown'}
 
 # titles in the same colours as the single-cell figures
 cond_colors = {'check_occ': 'xkcd:deep green', 'check_empty': 'xkcd:apple green',
-               'ret_cached': 'xkcd:purple', 'ret_baited': 'xkcd:dark grey'}
+               'ret_cached': 'xkcd:purple', 'ret_baited': 'xkcd:lavender'}
 
 CACHE_VERSION = 5                  # bump when compute_session's output changes
 

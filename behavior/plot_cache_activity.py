@@ -39,10 +39,10 @@ data_file = f"{root_dir}good_session_data.npy"
 session_info_file = f"{root_dir}good_sessions.xlsx"
 
 ''' Data params '''
-bird = 'LMN86'  # update as needed
+bird = 'CHC13'  # update as needed
 data_dict = np.load(data_file, allow_pickle=True).item()
 session_list = data_dict[bird]['all_sessions']
-session_list = ['260828']
+# session_list = ['260828']
 fps = 50  # Hz
 dt = 1 / fps
 
@@ -64,8 +64,8 @@ CELL_SELECTION = 'all'
 # computed, so each cell gets its own set of events, and its raster shows
 # the events its curves were actually built from.
 subsample_drift = False
-subsample_metric = 'firing rate'   # 'firing rate' | 'amplitude'
-subsample_thresh = 0.5             # keep events >= this x the session average
+subsample_metric = 'amplitude'   # 'firing rate' | 'amplitude'
+subsample_thresh = 0.7             # keep events >= this x the session average
 thresh_t_window = 60.0             # seconds centred on the event
 
 # collect sessions with pose tracking & ephys
@@ -85,8 +85,8 @@ event_window = 10                                    # seconds, total
 fr_halfwidth_raster = int((event_window / 2) / dt)   # frames each side
 raster_t_pts = np.arange(-fr_halfwidth_raster, fr_halfwidth_raster + 1) * dt
 
-# ~40 ms Gaussian smoothing for the tuning curves
-sigma_frames = fps // 25
+# ~20 ms Gaussian smoothing for the tuning curves
+sigma_frames = 1
 
 # style
 cache_color = 'xkcd:orange'
